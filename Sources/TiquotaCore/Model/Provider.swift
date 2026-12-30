@@ -1,0 +1,23 @@
+/// 工具的唯一标识。用结构体而不是枚举，新增工具时不需要改核心模块。
+public struct ProviderID: RawRepresentable, Hashable, Sendable, Codable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { rawValue }
+}
+
+/// 一家工具的描述。各项能力都是可选的，只支持其中一种也能接入。
+public struct ProviderDescriptor: Sendable, Identifiable {
+    public let id: ProviderID
+    public let displayName: String
+    public let quota: (any QuotaSource)?
+
+    public init(id: ProviderID, displayName: String, quota: (any QuotaSource)? = nil) {
+        self.id = id
+        self.displayName = displayName
+        self.quota = quota
+    }
+}

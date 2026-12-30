@@ -1,0 +1,575 @@
+# Tiquota 开发文档
+
+> 状态：阶段 1 的数据层已完成，界面待设计。最后更新：2026-12-30
+>
+> 文中标有「实测」的结论来自本机环境：macOS 27.3.1、Claude Code 2.1.358、codex-cli 0.180.0、agy 1.6.6。标有「待验证」的内容还没有数据支撑，实现前必须先确认。
+
+## 1. 目标与范围
+
+Tiquota 是一个 macOS 原生菜单栏应用，用来查看 AI 编程工具的额度、本地用量、成本和生成速率。
+
+### 1.1 首版功能
+
+| 编号 | 功能 | 说明 |
+|---|---|---|
+| F1 | 用量查询 | 显示 Claude、Codex、Antigravity 的 5 小时和每周额度，刷新频率可设置 |
+| F2 | 本地会话分析 | 按日期、项目、模型、会话统计 token 和成本 |
+| F3 | 价格表 | 自动更新，支持查看和手动改价 |
+| F4 | 实时速率 | 显示活跃会话的 tok/s 和 tok/min |
+| F5 | 可扩展 | 新增一家工具时不改核心模块和界面主流程 |
+
+### 1.2 不做的事
+
+- 不读取、保存或刷新任何一家的登录凭据，不导入浏览器 Cookie。
+- 不拦截网络流量，不做本地代理。
+- 不修改 Claude、Codex、Antigravity 的配置文件和会话数据。
+- 首版不做多账号切换、多设备同步、桌面小组件、自动更新。
+
+### 1.3 默认决定
+
+以下几项按默认值推进，可以随时调整。
+
+| 事项 | 默认值 |
+|---|---|
+| 使用方式 | 自用，本地 ad-hoc 签名。对外分发需要 Apple 开发者账号做签名和公证 |
+| 最低系统版本 | macOS 14 |
+| 构建工具 | 不装 Xcode，使用 Command Line Tools 和 SwiftPM |
+| 界面语言 | 简体中文，文案集中管理，方便以后加语言 |
+| 默认刷新间隔 | 5 分钟 |
+
+## 2. 技术选型
+
+| 部分 | 选择 | 理由 |
+|---|---|---|
+| 语言 | Swift 6，开启严格并发检查 | 原生，编译期发现数据竞争 |
+| 界面 | SwiftUI，菜单栏和面板用 AppKit（`NSStatusItem`、`NSPanel`） | 菜单栏文字需要精细控制和高频更新 |
+| 图表 | Swift Charts | 系统自带 |
+| 存储 | 系统 SQLite3 | 数据量适合，读 Antigravity 会话库也要用到 |
+| 文件监听 | FSEvents | 可以递归监听目录 |
+| 解压 | 内置 zstd 解码器 C 源码 | 系统的 Compression 框架没有公开 zstd 支持（实测） |
+| 测试 | Swift Testing | 不装 Xcode 也能运行（实测） |
+
+除 zstd 外不引入第三方依赖。
+
+### 2.1 不装 Xcode 的构建限制
+
+- macOS 27 SDK 把 `@State` 改成了宏，Command Line Tools 没有带对应插件，编译会失败（实测）。
+- 构建脚本固定使用 `/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk`。该 SDK 下 `MenuBarExtra`、`@State`、`@Observable`、Charts 和 Swift Testing 的最小工程可以编译并通过测试（实测）。
+- 编译器自动查找宏插件不可靠，编译测试时可能报 `plugin for module 'TestingMacros' not found`。`scripts/test.sh` 已显式加载该插件，所以要用脚本运行测试，不要直接用 `swift test`。
+- 没有 SwiftUI 预览，也不能使用 27 SDK 新增的 API。以后安装 Xcode 时，工程结构不用改。
+
+### 2.2 自己写还是参考开源
+
+自己搭骨架，难啃的部分参考或移植开源代码，不 fork 整个项目。CodexBar 约 30 万行 Swift，大部分功能用不上；token-monitor 是 Electron 项目，只能借鉴算法。
+
+| 部分 | 做法 |
+|---|---|
+| 菜单栏、面板、分析窗口 | 自己写 |
+| Provider 协议、调度、存储 | 自己写 |
+| 三家额度查询 | 自己写，错误关键词参考 CodexBar |
+| Claude、Codex 日志解析 | 自己写，完成后对照 CodexBar 的实现和测试查漏 |
+| 价格与成本 | 自己写，数据用 LiteLLM |
+| 实时速率 | 用 token-monitor 的算法，以 Swift 重写 |
+| Antigravity 会话解析 | 移植 CodexBar 的相关代码 |
+| zstd 解码 | 直接用 CodexBar 内置的官方 C 源码 |
+
+CodexBar 和 token-monitor 都是 MIT 许可，zstd 是 BSD 许可。移植的文件在开头注明来源，许可证统一放在 `Resources/THIRD_PARTY_NOTICES.md`。
+
+## 3. 总体架构
+
+```text
+┌──────────────────────────── Tiquota（App）─────────────────────────────┐
+│  菜单栏        弹出面板        分析窗口        设置                     │
+└───────────────────────────────┬────────────────────────────────────────┘
+                                │ @Observable 状态（主线程）
+┌───────────────────────────────┴──────── TiquotaCore ───────────────────┐
+│  QuotaScheduler    LogIngestor     RateTracker     PricingCatalog      │
+│  定时查额度        增量读日志      计算速率        价格与成本          │
+│                         UsageStore（SQLite）                           │
+└───────────────────────────────┬────────────────────────────────────────┘
+                                │ 协议：QuotaSource / SessionLogSource
+┌───────────────────────────────┴────── TiquotaProviders ────────────────┐
+│        Claude               Codex               Antigravity            │
+└───────────────┬───────────────────────────────────┬────────────────────┘
+          官方 CLI（查额度）              本地会话日志（只读）
+```
+
+额度和日志是两条独立的数据流，一条出错不影响另一条。
+
+### 3.1 目录结构
+
+```text
+Package.swift
+Sources/
+  CZstd/                 zstd 解码器和许可证
+  TiquotaCore/           数据模型、调度、存储、价格、速率；不依赖 SwiftUI
+  TiquotaProviders/
+    Claude/  Codex/  Antigravity/
+    ProviderRegistry.swift
+  tiquotactl/            命令行工具，没有界面时查看和验证数据
+  Tiquota/               应用入口、菜单栏、面板、窗口、设置
+Tests/
+  TiquotaCoreTests/  TiquotaProvidersTests/
+  Fixtures/              人工构造的脱敏样本
+Resources/
+  Info.plist  pricing-fallback.json  THIRD_PARTY_NOTICES.md
+scripts/
+  build.sh  test.sh  bundle.sh  reconcile.sh
+docs/
+```
+
+依赖方向固定为 `Tiquota → TiquotaProviders → TiquotaCore`，不允许反向引用。
+
+## 4. Provider 扩展机制
+
+每家工具由一个描述对象和两种可选能力组成。只支持其中一种能力的工具也能接入。
+
+```swift
+public struct ProviderDescriptor: Sendable {
+    public let id: ProviderID            // "claude" / "codex" / "antigravity"
+    public let displayName: String
+    public let quota: (any QuotaSource)?
+    public let logs: (any SessionLogSource)?   // 阶段 2 加入
+}
+
+public protocol QuotaSource: Sendable {
+    /// 查询一次额度。实现方负责超时和取消，不得弹出登录界面。
+    func fetch() async throws(QuotaError) -> QuotaSnapshot
+}
+
+public protocol SessionLogSource: Sendable {
+    /// 需要监听的目录，不存在的目录由调用方忽略。
+    var roots: [URL] { get }
+    func canParse(_ file: URL) -> Bool
+    /// 从上次的位置继续解析，返回新事件和新位置。同一输入重复解析，结果必须相同。
+    func parse(_ file: URL, from cursor: LogCursor?) throws -> ParsedBatch
+}
+```
+
+新增一家工具的步骤：
+
+1. 在 `TiquotaProviders` 下新建目录，实现需要的协议。
+2. 在 `ProviderRegistry` 注册。
+3. 补充样本和测试。
+
+设置页、面板和统计都从注册表生成，不写死工具名称。
+
+## 5. 数据模型
+
+```swift
+public struct QuotaSnapshot: Sendable {
+    public let provider: ProviderID
+    public let windows: [QuotaWindow]
+    public let capturedAt: Date?         // 数据的采集时间，可能早于查询时间，见 6.1；nil 表示未知
+}
+
+public struct QuotaWindow: Sendable, Identifiable {
+    public let id: String                // 例如 "session"、"codex-primary"、"gemini-5h"
+    public let group: String?            // 额度分组，例如 "Gemini Models"；只有一组时为 nil
+    public let label: String             // 按窗口长度生成，例如“5 小时”“每周”
+    public let usedPercent: Double?      // nil 表示未知，不能当作 0
+    public let resetsAt: Date?
+    public let duration: TimeInterval?   // 秒
+}
+
+public struct UsageEvent: Sendable {     // 一次模型响应
+    public let provider: ProviderID
+    public let key: String               // 去重键，见 7.2
+    public let sessionID: String
+    public let projectPath: String?
+    public let model: String
+    public let endedAt: Date
+    public let startedAt: Date?          // nil 时不参与速率计算
+    public let tokens: TokenCounts
+    public let speedTier: String?        // 影响单价的服务等级
+}
+
+public struct TokenCounts: Sendable {    // 各项互不重叠
+    public var input: Int                // 不含缓存
+    public var cacheRead: Int
+    public var cacheWrite5m: Int
+    public var cacheWrite1h: Int
+    public var output: Int               // 含推理 token
+    public var reasoning: Int            // output 的子集，只用于展示
+}
+
+public enum SessionActivity: Sendable {
+    case generating(since: Date)
+    case runningTool(since: Date)
+    case idle
+}
+```
+
+额度数据来自外部程序，`QuotaWindow` 创建时统一检查范围：百分比、窗口长度、重置时间不合理时一律视为未知，不能崩溃，也不能显示成 0%。
+
+各家日志的统计口径不同，**必须在 Provider 内部换算成上面的口径**，核心模块不处理差异。
+
+## 6. F1 用量查询
+
+### 6.1 数据来源
+
+| 工具 | 命令 | 返回格式 |
+|---|---|---|
+| Claude | `claude -p "/usage" --output-format json --no-session-persistence --setting-sources= --strict-mcp-config` | JSON，额度在 `result` 文本里 |
+| Codex | `codex app-server`，依次发送 `initialize`、`initialized`、`account/rateLimits/read` | JSON-RPC |
+| Antigravity | `agy usage --json` | JSON，额度在 `command.data.groups` |
+
+Claude 和 Antigravity 的查询本身都不消耗 token（实测，返回的用量为 0）。
+
+**Claude**
+
+- `--setting-sources=` 不能省。不加时每次查询都会触发用户配置的 `SessionStart` hook，加上后不触发，额度照常返回（实测）。
+- `--strict-mcp-config` 也不能省。只加 `--setting-sources=` 时仍会加载 2 个 MCP 服务，两者都加后为 0 个（实测）。
+- 需要解析的文本格式如下。标签、百分比、重置时间分别提取，年份和时区都可能出现：
+
+  ```text
+  Current session: 23% used · 4h 39m of 5h · resets Dec 30 at 6:40pm (Asia/Taipei)
+  Current week (all models): 6% used · day 3 of 7 · resets Jan 4, 2027 at 4am (Asia/Taipei)
+  ```
+
+- **断网时不报错，而是返回本地缓存**（实测）。所以采集时间取自 `~/.claude.json` 的 `cachedUsageUtilization.fetchedAtMs`，不能用查询时间。该文件含账号信息，只解码这一个字段。读取失败时显示“采集时间未知”，不能用查询时间代替。联网时，几十秒内的缓存会直接复用，更旧的会重新拉取。
+- **未登录时退出码仍为 0，`is_error` 为 false**，只是内容换成了 `Estimated cost: …` 的费用统计（实测）。使用 API Key 时预计相同，所以提示为“未登录订阅账号，或正在使用 API Key”。
+- `/usage` 后半部分是用量分析，也含有很多百分比。只识别以 `Current session` 或 `Current week` 开头的行。
+- 文本格式没有稳定性承诺。解析不到任何额度行时返回 `unrecognizedFormat`，界面提示格式变化，不显示 0%。
+
+**Codex**
+
+- 使用 `rateLimits.primary` 和 `secondary`，窗口长度取 `windowDurationMins`，不按字段名推断。
+- `rateLimitsByLimitId` 中的其他额度作为附加窗口显示。
+- 未登录时返回错误 `codex account authentication required to read rate limits`（实测）。
+- 会话日志的 `token_count` 事件也带 `rate_limits`。解析日志时顺便更新额度，以采集时间较新的为准。
+
+**Antigravity**
+
+- 返回的是剩余比例 `remaining_fraction`，换算为 `已用 = 1 - 剩余`。
+- 按 `groups[].buckets[]` 展示，Gemini 与 Claude/GPT 是两组独立额度。
+- 比例明显超出 0–1 时视为未知；`status` 存在且不是 `SUCCESS` 时按失败处理。
+- 环境变量加 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，避免后台查询触发自动更新。
+- 断网时退出码为 1，原因在标准错误里（实测）。未登录时的输出尚未实测，关键词参考自 CodexBar。
+
+### 6.2 子进程规范
+
+- **查找可执行文件**：从 Finder 启动的应用拿不到终端的 `PATH`。依次查找用户设置的路径、`~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin`，最后查找登录 shell 的 `PATH`。手动指定的路径无效时直接报错，不换用其他版本。
+- **环境变量**：通过登录 shell 读取一次并缓存，只传递白名单内的变量。代理设置常写在 `.zshrc` 里，不读取会导致从 Finder 启动后无法联网。代理变量整组取自同一来源，不能混用。
+- **隔离**：工作目录用专用空目录，关闭标准输入，避免把用户项目的配置带进来。每个子进程在独立会话中运行，没有控制终端，无法弹出登录提示。
+- **限制**：Claude 和 Codex 超时 30 秒，Antigravity 超时 60 秒，输出上限 1 MB。超时后结束整个进程组。对话类查询拿到回复后不再受超时和输出上限影响。
+- **错误分类**：先判断代理错误，再判断未登录。代理的 407 错误也含有 `authentication required`，顺序反了会误报为未登录。
+- **日志**：不记录原始输出，其中可能有账号信息。
+
+### 6.3 调度
+
+- 可选间隔：手动、1、2、5、15、30 分钟。有一个全局值，每家可以单独覆盖。
+- 同一家同时只允许一个查询，重复触发会合并到进行中的查询。
+- 各家查询时间错开几秒，避免同时启动多个进程。
+- 连续失败时间隔翻倍，上限 60 分钟；成功或手动刷新后恢复，手动刷新合并到进行中的查询时也一样。
+- 系统睡眠时暂停。唤醒后等网络恢复，再补查一次。调度器已提供 `start()` 和 `stop()`，系统事件在应用层接入。
+- 某个窗口到达重置时间后，安排一次查询，不直接把界面归零。
+
+### 6.4 状态与错误
+
+| 状态 | 界面表现 |
+|---|---|
+| 正常 | 百分比、重置倒计时、更新时间 |
+| 查询失败，有旧数据 | 保留旧数据并变灰，显示采集时间和原因 |
+| 未安装 CLI | 提示未找到命令，可手动指定路径 |
+| 未登录 | 提示在终端登录，应用不发起登录 |
+| 格式无法识别 | 提示 CLI 格式可能已变化，显示 CLI 版本 |
+
+## 7. F2 本地会话分析
+
+### 7.1 读取流程
+
+1. 启动时扫描全部目录，对比文件记录，只处理新增或变化的文件。
+2. FSEvents 监听目录，延迟设为 0.3 秒。
+3. 从上次的字节位置继续读，只处理以换行结尾的完整行，剩余部分留到下次。
+4. 事件和读取位置在同一个 SQLite 事务中写入，崩溃后不会丢失或重复。
+5. 文件变短或 inode 变化时，从头重新解析。去重键保证结果不会翻倍。
+6. 每 10 分钟做一次低优先级全量检查，弥补漏掉的文件事件。
+
+单行解析失败时跳过并计数，不中断整个文件。日志字段一律按可选处理，未知类型直接忽略。
+
+### 7.2 各家解析规则
+
+#### Claude
+
+- 位置：`~/.claude/projects/**/*.jsonl`，包含 `subagents` 子目录；设置了 `CLAUDE_CONFIG_DIR` 时使用该目录。
+- 用量来自 `type == "assistant"` 的 `message.usage`，忽略模型为 `<synthetic>` 的记录。
+- **必须去重**。一条响应会按内容块写成多行，每行都带完整用量。去重键为 `message.id + requestId`，重复时更新而不是累加。不去重时输出 token 会多算约 2.6 倍（实测）。
+- 缓存写入分为 `ephemeral_5m_input_tokens` 和 `ephemeral_1h_input_tokens`，两者单价不同，分开保存。
+- `cost-state` 记录带有官方计算的成本，只用于对账，不计入统计。
+
+#### Codex
+
+- 位置：`~/.codex/sessions/**` 和 `~/.codex/archived_sessions/*`；设置了 `CODEX_HOME` 时使用该目录。
+- 格式有 `.jsonl` 和 `.jsonl.zst`。本机 868 个文件中有 851 个是压缩格式（实测）。压缩文件整体流式解压，不做断点续读。
+- 新格式：读取 `token_usage_record`，去重键为 `response_id`。
+- 旧格式：文件中没有 `token_usage_record` 时，用 `token_count` 的 `total_token_usage` 相邻差值，去重键为会话 ID 加累计值。
+- 同一文件只使用一种格式，避免重复计算。本机两种格式分别有 627 个和 169 个文件，另有 72 个文件没有用量（实测）。
+- `token_usage_record` 可能没有 `model` 字段，此时取最近一条 `turn_context` 的模型。
+- `input_tokens` 包含 `cached_input_tokens`，要减去后再存；`output_tokens` 已包含推理 token。
+- 会话归档后文件会移动并压缩，靠会话 ID 和响应 ID 去重，不依赖路径。
+- 待验证：`cache_write_input_tokens` 是否包含在 `input_tokens` 中；`raw_response_completed` 中的自动审查用量是否已在其他会话文件中记录。
+
+#### Antigravity
+
+- 位置：`~/.gemini/antigravity-cli/conversations/*.db`、`~/.gemini/antigravity-acp/conversations/*.db`、`~/.gemini/antigravity/conversations/*.db`。
+- 以只读方式打开 SQLite，读取 `gen_metadata` 表的 `data` 字段。监听时要包含 `-wal` 文件。
+- `data` 是未公开的 protobuf，字段参考 CodexBar 的解析结果：
+
+  | 路径 | 含义 |
+  |---|---|
+  | `1.4.2` | 输入 token |
+  | `1.4.5` | 缓存读取 token |
+  | `1.4.9` / `1.4.10` | 推理 / 输出 token |
+  | `1.4.11` | 响应 ID |
+  | `1.9.4` | 时间戳 |
+  | `1.19` | 模型名 |
+
+- 待验证：本机的会话库还没有生成记录，以上字段、推理 token 是否计入输出、能否算出耗时，都需要真实数据确认。确认之前，界面显示“暂无数据”。
+
+### 7.3 存储
+
+数据库位于 `~/Library/Application Support/Tiquota/tiquota.sqlite`，使用 WAL 模式。
+
+| 表 | 主要字段 | 用途 |
+|---|---|---|
+| `usage_event` | `provider, key`（联合主键）、会话、项目、模型、起止时间、各类 token、`cost_usd`、`price_rev` | 每次响应一行 |
+| `session` | `provider, session_id`（联合主键）、项目、起止时间 | 会话列表 |
+| `log_file` | 路径、inode、大小、修改时间、字节位置、解析器版本和状态 | 增量读取 |
+| `quota_sample` | 工具、窗口、已用百分比、重置时间、采集时间 | 额度历史 |
+| `price_override` | 模型、各项单价 | 手动改价 |
+
+- 时间按 UTC 保存，按本地时区的自然日统计。
+- 解析规则变化时提高解析器版本号，自动重新解析对应文件。
+- 源日志被清理后，已经入库的统计仍然保留。
+- 额度历史只在数值变化时写入，保留 90 天。
+
+**隐私**：不保存提示词、回复、工具参数、账号信息。项目路径只存在本地。
+
+### 7.4 分析窗口
+
+- 时间范围：今天、7 天、30 天、自定义。
+- 筛选：工具、项目、模型。
+- 总览：成本、总 token、缓存命中率、请求数。
+- 趋势：按天堆叠柱状图，可切换成本和 token。
+- 明细：项目、模型、会话三个表格，支持排序和导出 CSV。
+
+缓存命中率的定义为 `cacheRead / (input + cacheRead + cacheWrite)`。
+
+## 8. F3 价格表
+
+### 8.1 价格来源
+
+优先级从高到低：
+
+1. 用户手动设置的价格
+2. [LiteLLM 价格表](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json)
+3. [models.dev](https://models.dev/api.json)
+4. 随应用打包的备用价格
+
+以 LiteLLM 为主的原因：用 108 个 Claude 会话和日志里的官方成本对账，LiteLLM 误差为 0.0%；models.dev 没有 1 小时缓存写入价，中位数低估 15%（实测）。对账排除了包含 Haiku 的会话，Haiku 按上下文长度分档，需要在实现后补测。
+
+### 8.2 规则
+
+- 每 24 小时更新一次，使用 `ETag` 减少下载。失败时继续使用上次的有效版本。
+- 新数据要通过校验才能替换旧数据：能解析、包含三家的模型、价格不为负。
+- LiteLLM 的单位是美元/token，models.dev 是美元/百万 token，导入时统一换算成后者。
+- 按工具限定供应商查找，不做模糊匹配，避免把转售渠道的价格当成官方价。
+- 按单次请求判断长上下文分档和服务等级，不能对汇总后的 token 套用分档价。
+- 成本在入库时算好，并记录价格版本。之后官方调价不影响历史成本；手动改价会重算该模型的全部记录。
+- 未知模型显示“未定价”，并单独列出，不按 0 计算。有价格后自动补算。
+
+界面统一使用“API 等价成本”这个名称，并说明它不是订阅的实际扣费。
+
+### 8.3 价格页面
+
+显示模型、输入、输出、缓存读取、缓存写入（5 分钟和 1 小时）单价、来源和更新时间。支持搜索、手动改价、恢复默认、立即更新。
+
+## 9. F4 实时速率
+
+### 9.1 数据的更新时机
+
+- Claude 的助手消息在整条响应结束后才写入日志，流式输出期间日志里没有 token 数；请求开始的记录会立即写入，延迟约 0.1 秒（实测）。
+- 因此速率在每条响应完成时更新，不会逐字变化。[token-monitor](https://github.com/Javis603/token-monitor) 也是对日志中的累计计数做差值。
+- Agent 工作时会连续产生很多短响应。相邻更新间隔的中位数，Claude 为 8.5 秒，Codex 为 9.5 秒，两者都有约 33% 的间隔超过 15 秒（实测，只统计 5 分钟以内的间隔）。
+
+### 9.2 计算方法
+
+```text
+tok/s   = 输出 token ÷ 响应耗时（秒）
+tok/min = 全部 token ÷ 响应耗时（秒）× 60
+```
+
+| 工具 | 响应开始 | 响应结束 |
+|---|---|---|
+| Claude | 同一文件中最近一条 `api-request` 的时间 | 该消息最后一个内容块的时间 |
+| Codex | 最近一条任务开始或工具返回的时间 | `token_usage_record` 的时间 |
+| Antigravity | 待验证 | 待验证 |
+
+- 这是包含排队和首字等待的端到端速率，不是模型的解码速度。Codex 的开始时间是推算的，两家不宜直接比较。
+- 旧版 Claude 日志如果没有 `api-request`，改用上一条用户消息或工具结果的时间。
+- 每个样本活跃 8 秒。菜单栏显示活跃样本的合并速率：`输出 token 之和 ÷ 耗时之和`。
+- 超过 8 秒后数值变灰并保留，3 分钟后清除。
+- 历史扫描得到的事件不进入实时速率，只处理结束时间在最近 10 秒内的响应。
+- 耗时小于等于 0 或缺少开始时间的响应不参与计算。
+
+### 9.3 活动状态
+
+| 状态 | Claude | Codex |
+|---|---|---|
+| 生成中 | 有 `api-request`，之后还没有助手消息 | 任务开始或工具返回后，还没有用量记录 |
+| 执行工具 | 有 `call-started` 或工具调用，还没有结果 | 有工具调用，还没有输出 |
+| 空闲 | 回合结束，或 10 分钟没有新日志 | `task_complete`、`turn_aborted`，或 10 分钟没有新日志 |
+
+生成中显示“生成中，已 N 秒”，由界面计时，不需要读取日志。
+
+### 9.4 延迟目标
+
+日志写入到界面更新不超过 1 秒：FSEvents 延迟 0.3 秒，加上解析和刷新。实时速率直接从新事件计算，不等统计查询完成。
+
+## 10. 界面
+
+### 10.1 菜单栏
+
+- 默认显示一个图标、最紧张的额度百分比和当前速率，例如 `23% · 116 tok/s`。
+- 可以设置显示哪些工具、是否显示速率、使用哪种单位。
+- 使用等宽数字，避免数值变化时宽度抖动。最多每秒刷新一次。
+
+### 10.2 弹出面板
+
+从上到下依次为：
+
+1. 各工具额度：进度条、百分比、重置时间、更新时间
+2. 活跃会话：项目、模型、状态、速率
+3. 今日 API 等价成本，按工具列出
+4. 底部操作：打开分析窗口、刷新、设置
+
+额度达到 75% 和 90% 时改变颜色，同时显示文字，不只依靠颜色区分。
+
+### 10.3 设置
+
+| 分组 | 内容 |
+|---|---|
+| 通用 | 刷新间隔、开机启动、菜单栏显示内容、速率单位 |
+| 工具 | 启用或停用、单独的刷新间隔、可执行文件路径、连接测试 |
+| 价格 | 价格表、手动改价、立即更新 |
+| 提醒 | 额度阈值、重置提醒 |
+| 数据 | 数据库大小、重新扫描、清除数据 |
+
+## 11. 构建与测试
+
+### 11.1 命令
+
+| 命令 | 作用 |
+|---|---|
+| `scripts/build.sh` | 编译，固定 SDK 路径 |
+| `scripts/test.sh` | 运行全部测试 |
+| `tiquotactl quota [工具…] [--json]` | 查询一次额度，程序在 `.build/debug/` 下 |
+| `tiquotactl watch [工具…] [--every 分钟]` | 按频率持续查询 |
+| `scripts/bundle.sh` | 生成 `Tiquota.app` 并做 ad-hoc 签名 |
+| `scripts/reconcile.sh` | 用本机真实日志对账，只输出汇总数字 |
+
+应用设置 `LSUIElement = true`，不在程序坞显示。因为要读取其他工具的目录并启动 CLI，所以不启用 App Sandbox，也就不能上架 Mac App Store。
+
+### 11.2 测试要求
+
+**样本**：全部人工构造，保留真实结构，不提交真实日志、路径和账号信息。
+
+| 模块 | 必测内容 |
+|---|---|
+| 额度解析 | 正常、未登录、格式变化、缺少重置时间、跨年日期、不同时区 |
+| Claude 日志 | 多行去重、半行写入、文件截断、5 分钟和 1 小时缓存 |
+| Codex 日志 | 新旧格式、zstd、归档移动、缺少模型字段 |
+| 价格 | 分档价、单位换算、未知模型、手动改价重算 |
+| 速率 | 8 秒过期、并发会话合并、历史事件不触发、缺少开始时间 |
+| 调度 | 合并重复查询、失败退避、睡眠和唤醒 |
+| 存储 | 重复解析结果不变、中断后恢复、数据库升级 |
+
+### 11.3 验收标准
+
+| 项目 | 标准 |
+|---|---|
+| Claude 成本 | 与日志中 `cost-state` 的误差小于 1% |
+| 重复扫描 | 统计结果完全一致 |
+| 首次扫描 | 本机现有数据 10 秒内完成，期间界面不卡顿 |
+| 速率延迟 | 日志写入后 1 秒内更新 |
+| 空闲占用 | CPU 平均低于 1%，内存低于 150 MB |
+
+后三项是目标值，在对应阶段测量后写回本文档。
+
+## 12. 开发阶段
+
+界面还没有确定，所以先做数据层，每个阶段用 `tiquotactl` 查看和验证结果。界面设计确定后，再统一补上各阶段的界面部分。
+
+### 阶段 1：骨架与额度
+
+数据层：
+
+- [x] SwiftPM 工程、构建和测试脚本、`.gitignore`
+- [x] 数据模型、Provider 协议和注册表
+- [x] 子进程执行器和可执行文件查找
+- [x] 三家额度查询和调度器
+- [x] 命令行工具 `tiquotactl`
+
+界面（待设计）：
+
+- [ ] 菜单栏、额度面板、基础设置
+- [ ] 保存刷新频率等设置，接入睡眠、唤醒和网络事件
+- [ ] 打包脚本 `bundle.sh`
+
+**完成标准**：三家额度与各自 CLI 显示一致；断网、未登录时提示正确；后台查询不触发用户 hook。
+
+### 阶段 2：日志与成本
+
+- [ ] SQLite 存储和升级机制
+- [ ] 增量读取和 FSEvents 监听
+- [ ] Claude、Codex 解析器和 zstd
+- [ ] 价格表和成本计算
+- [ ] 对账脚本，面板显示今日成本
+
+**完成标准**：Claude 对账误差小于 1%；重复扫描结果一致；7.2 中 Codex 的待验证项有结论。
+
+### 阶段 3：实时速率
+
+- [ ] 速率计算和活动状态
+- [ ] 菜单栏速率、活跃会话列表
+- [ ] tok/s 与 tok/min 切换
+
+**完成标准**：Claude 和 Codex 同时运行时，会话分别显示，合并速率正确，延迟不超过 1 秒。
+
+### 阶段 4：分析窗口
+
+- [ ] 总览、趋势图、三个明细表
+- [ ] 筛选、排序、CSV 导出
+- [ ] 价格页面和手动改价
+
+**完成标准**：任意筛选条件下，明细之和等于总览。
+
+### 阶段 5：完善
+
+- [ ] Antigravity 会话解析，需要先产生真实会话数据
+- [ ] 额度提醒、开机启动
+- [ ] 性能测量，补充使用说明和第三方许可
+
+**完成标准**：11.3 全部达标。
+
+## 13. 风险
+
+| 风险 | 影响 | 应对 |
+|---|---|---|
+| Claude `/usage` 文本格式变化 | 额度无法显示 | 明确报错并保留旧数据；解析器独立，便于快速修复 |
+| 日志格式变化 | 统计缺失 | 字段按可选处理；统计无法识别的记录并在设置中提示；定期运行对账 |
+| Antigravity 数据格式未公开 | 统计或速率无法实现 | 放在最后阶段，与额度功能分开 |
+| `codex app-server` 是实验功能 | 额度查询失效 | 用日志中的 `rate_limits` 作为后备 |
+| 查询过于频繁被限流 | 额度更新延迟 | 最短 1 分钟，失败后拉长间隔 |
+| 固定使用旧 SDK | 系统升级后可能不可用 | 构建脚本检查 SDK，缺失时给出提示；必要时安装 Xcode |
+
+## 14. 合规与参考
+
+- [Claude Code 法律与合规说明](https://code.claude.com/docs/en/legal-and-compliance)：不允许开发者收集、存储或中转 Claude.ai 凭据。
+- [Antigravity 条款](https://antigravity.google/terms)：禁止在第三方软件中直接使用其凭据，允许通过官方支持的接口运行未修改的程序。
+- [CodexBar](https://github.com/steipete/CodexBar)（MIT）：额度来源、Antigravity 字段、zstd 内置方式。
+- [token-monitor](https://github.com/Javis603/token-monitor)（MIT）：实时速率的计算和展示方式。
+- [zstd](https://github.com/facebook/zstd)（BSD）：随应用打包，需附许可证。
+
+使用参考项目代码的规则见 2.2。
