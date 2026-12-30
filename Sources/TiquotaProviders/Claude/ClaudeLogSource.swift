@@ -21,6 +21,10 @@ public struct ClaudeLogSource: SessionLogSource {
         var requests: [Request] = []
         /// 最近一次用户输入或工具结果的时间，旧版日志没有请求记录时使用
         var lastInputAt: Date?
+        var sessionID: String?
+        /// 最近使用的模型。发出请求时就能知道，不用等响应
+        var model: String?
+        var phase: PhaseTracker?
 
         struct Request: Codable {
             let id: String
@@ -28,13 +32,19 @@ public struct ClaudeLogSource: SessionLogSource {
         }
     }
 
-    private struct RequestLine: Decodable { let id: String? }
+    private struct RequestLine: Decodable {
+        struct Parameters: Decodable { let model: String? }
+        let id: String?
+        let sessionId: String?
+        let params: Parameters?
+    }
     private struct UserLine: Decodable { let cwd: String? }
 
     private struct AssistantLine: Decodable {
         struct Message: Decodable {
             let id: String?
             let model: String?
+            let stop_reason: String?
             let usage: Usage?
         }
         struct Usage: Decodable {
@@ -66,18 +76,23 @@ public struct ClaudeLogSource: SessionLogSource {
         var events: [UsageEvent] = []
         var positions: [String: Int] = [:]
         var skipped = 0
+        var phase = state.phase ?? PhaseTracker()
 
         let offset = try LogReader.forEachLine(in: file, from: cursor?.offset ?? 0) { line in
             guard let header = LogLineHeader(line) else {
                 if line.contains("\"output_tokens\"") { skipped += 1 }
                 return
             }
+            phase.touch(header.timestamp)
             switch header.type {
             case "api-request":
                 guard let request = try? decoder.decode(RequestLine.self, from: line.data),
                       let at = header.timestamp else { return }
                 state.requests.append(State.Request(id: request.id ?? "", at: at))
                 if state.requests.count > 32 { state.requests.removeFirst() }
+                state.sessionID = request.sessionId ?? state.sessionID
+                state.model = request.params?.model ?? state.model
+                phase.enter(.generating, at: at)
             case "assistant":
                 guard let entry = try? decoder.decode(AssistantLine.self, from: line.data),
                       let endedAt = header.timestamp else {
@@ -85,6 +100,11 @@ public struct ClaudeLogSource: SessionLogSource {
                     return
                 }
                 if state.project == nil { state.project = entry.cwd }
+                state.sessionID = entry.sessionId ?? state.sessionID
+                // 需要执行工具时回合还没结束；其他原因（包括报错产生的合成消息）都表示停下了
+                if entry.message.stop_reason != nil || entry.message.model == "<synthetic>" {
+                    phase.enter(entry.message.stop_reason == "tool_use" ? .runningTool : .idle, at: endedAt)
+                }
                 guard let id = entry.message.id, let usage = entry.message.usage,
                       let model = entry.message.model, model != "<synthetic>" else { return }
 
@@ -110,12 +130,27 @@ public struct ClaudeLogSource: SessionLogSource {
             case "user":
                 state.lastInputAt = header.timestamp ?? state.lastInputAt
                 if state.project == nil { state.project = (try? decoder.decode(UserLine.self, from: line.data))?.cwd }
+                if line.contains("\"text\":\"[Request interrupted by user") {
+                    phase.enter(.idle, at: header.timestamp)
+                } else if state.requests.isEmpty {
+                    // 旧版日志没有请求记录，用户输入和工具结果之后就是新的请求
+                    phase.enter(.generating, at: header.timestamp)
+                }
             default: break
             }
         }
+        state.phase = phase
         let newState = try JSONEncoder().encode(state)
         return ParsedBatch(
             events: events, cursor: LogCursor(offset: offset, state: newState), skippedLines: skipped)
+    }
+
+    public func activity(of file: URL, at cursor: LogCursor) -> SessionActivity? {
+        guard let state = try? JSONDecoder().decode(State.self, from: cursor.state),
+              let phase = state.phase, let since = phase.since, let updatedAt = phase.updatedAt else { return nil }
+        return SessionActivity(
+            provider: provider, sessionID: state.sessionID ?? file.deletingPathExtension().lastPathComponent,
+            projectPath: state.project, model: state.model, phase: phase.phase, since: since, updatedAt: updatedAt)
     }
 
     private static func tokens(_ usage: AssistantLine.Usage) -> TokenCounts {

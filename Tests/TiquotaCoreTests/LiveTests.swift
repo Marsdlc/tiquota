@@ -1,0 +1,145 @@
+import Foundation
+import Testing
+@testable import TiquotaCore
+
+private let sample = ProviderID(rawValue: "sample")
+private let start = Date(timeIntervalSince1970: 1_800_000_000)
+
+/// 在 `ended` 秒结束、耗时 `duration` 秒的响应
+private func event(
+    _ key: String, session: String = "a", ended: TimeInterval = 0, duration: TimeInterval? = 2,
+    output: Int = 100, input: Int = 900
+) -> UsageEvent {
+    UsageEvent(
+        provider: sample, key: key, sessionID: session, projectPath: "/p", model: "m",
+        startedAt: duration.map { start + ended - $0 }, endedAt: start + ended,
+        tokens: TokenCounts(input: input, output: output))
+}
+
+private func activity(
+    _ phase: SessionPhase, session: String = "a", since: TimeInterval = 0, updated: TimeInterval? = nil, model: String = "m"
+) -> SessionActivity {
+    SessionActivity(
+        provider: sample, sessionID: session, projectPath: "/p", model: model, phase: phase,
+        since: start + since, updatedAt: start + (updated ?? since))
+}
+
+@Suite struct LiveTrackerTests {
+    private func tracker(_ events: [UsageEvent], _ activities: [String: SessionActivity] = [:], at time: TimeInterval = 0) -> LiveTracker {
+        var tracker = LiveTracker()
+        tracker.apply(LiveUpdate(events: events, activities: activities), now: start + time)
+        return tracker
+    }
+
+    @Test func 计算速率并按时过期和清除() {
+        let tracker = tracker([event("1")])
+        #expect(tracker.snapshot(now: start).rate == LiveRate(outputPerSecond: 50, tokensPerMinute: 30_000, isActive: true))
+        #expect(tracker.snapshot(now: start + 7.9).rate?.isActive == true)
+        #expect(tracker.snapshot(now: start + 8).rate == LiveRate(outputPerSecond: 50, tokensPerMinute: 30_000, isActive: false))
+        #expect(tracker.snapshot(now: start + 179).sessions.count == 1)
+        #expect(tracker.snapshot(now: start + 180) == .empty)
+    }
+
+    @Test func 并发会话合并为输出之和除以耗时之和() {
+        let snapshot = tracker([
+            event("1", session: "a", duration: 2, output: 100), event("2", session: "b", duration: 8, output: 100),
+        ]).snapshot(now: start)
+        #expect(snapshot.rate?.outputPerSecond == 20)
+        #expect(snapshot.sessions.map { $0.rate?.outputPerSecond } == [50, 12.5])
+    }
+
+    @Test func 部分样本过期后只计算剩余的() {
+        var tracker = tracker([event("1", output: 100)])
+        tracker.apply(LiveUpdate(events: [event("2", ended: 5, output: 300)]), now: start + 5)
+        #expect(tracker.snapshot(now: start + 5).rate?.outputPerSecond == 100)
+        #expect(tracker.snapshot(now: start + 9).rate?.outputPerSecond == 150)
+        // 全部过期后保留最后一刻的数值，不会跳回两者的平均
+        #expect(tracker.snapshot(now: start + 20).rate == LiveRate(outputPerSecond: 150, tokensPerMinute: 36_000, isActive: false))
+    }
+
+    @Test func 忽略不能计算速率的响应() {
+        let snapshot = tracker([
+            event("没有开始时间", duration: nil), event("没有输出", output: 0), event("耗时过短", duration: 0.05),
+            event("历史", ended: -11), event("时钟错误", ended: 60),
+        ]).snapshot(now: start)
+        #expect(snapshot == .empty)
+    }
+
+    @Test func 同一响应分两次读到时不重复计算() {
+        var tracker = tracker([event("1", ended: 0, duration: 2, output: 100)])
+        tracker.apply(LiveUpdate(events: [event("1", ended: 1, duration: 3, output: 120)]), now: start + 1)
+        #expect(tracker.snapshot(now: start + 1).rate?.outputPerSecond == 40)
+    }
+
+    @Test func 会话状态和超时() {
+        let tracker = tracker([], ["/1": activity(.generating, since: -5, updated: 0), "/2": activity(.idle, session: "b")])
+        let snapshot = tracker.snapshot(now: start + 1)
+        #expect(snapshot.sessions.map(\.phase) == [.generating] && snapshot.sessions[0].since == start - 5)
+        #expect(snapshot.rate == nil)
+        // 进程被强行结束后不会一直显示生成中
+        #expect(tracker.snapshot(now: start + 600) == .empty)
+    }
+
+    @Test func 子任务与主会话合并显示() {
+        let sessions = tracker([], [
+            "/主": activity(.runningTool, since: 0, updated: 50, model: "大"),
+            "/子1": activity(.generating, since: 10, updated: 20, model: "小"),
+            "/子2": activity(.idle, since: 60),
+        ], at: 60).snapshot(now: start + 60).sessions
+        #expect(sessions.count == 1)
+        #expect(sessions[0].phase == .generating && sessions[0].model == "小" && sessions[0].since == start + 10)
+    }
+
+    @Test func 活跃会话排在前面且顺序固定() {
+        let snapshot = tracker([event("1", session: "a")], [
+            "/c": activity(.generating, session: "c"), "/b": activity(.runningTool, session: "b"),
+        ]).snapshot(now: start)
+        #expect(snapshot.sessions.map(\.id.sessionID) == ["b", "c", "a"])
+    }
+
+    @Test func 下一次变化的时间() {
+        let tracker = tracker([event("1")], ["/1": activity(.generating), "/2": activity(.idle, session: "b")])
+        #expect(tracker.nextChange(after: start) == start + 8)
+        #expect(tracker.nextChange(after: start + 8) == start + 180)
+        #expect(tracker.nextChange(after: start + 180) == start + 600)
+        #expect(tracker.nextChange(after: start + 600) == nil)
+        // 每个时间点前后，内容都应该确实不同；时间点之间没有变化
+        for time in [8.0, 180, 600] {
+            #expect(tracker.snapshot(now: start + time - 0.01) != tracker.snapshot(now: start + time))
+        }
+        #expect(tracker.snapshot(now: start + 9) == tracker.snapshot(now: start + 179))
+    }
+
+    @Test func 状态计时() {
+        var phase = PhaseTracker()
+        phase.enter(.runningTool, at: start)
+        phase.enter(.runningTool, at: start + 1)
+        #expect(phase.since == start)
+        phase.enter(.generating, at: start + 2)
+        phase.enter(.generating, at: start + 3)
+        #expect(phase.since == start + 3)
+        phase.touch(start + 9)
+        phase.touch(start + 4)
+        phase.touch(nil)
+        #expect(phase.updatedAt == start + 9)
+    }
+}
+
+@Suite(.timeLimit(.minutes(1))) struct LiveMonitorTests {
+    @Test func 内容变化时才通知() async throws {
+        let monitor = LiveMonitor(tracker: LiveTracker(activeDuration: 0.3))
+        var updates = await monitor.updates().makeAsyncIterator()
+        #expect(await updates.next() == .empty)
+        let now = Date()
+        let live = UsageEvent(
+            provider: sample, key: "1", sessionID: "a", projectPath: nil, model: "m",
+            startedAt: now - 1, endedAt: now, tokens: TokenCounts(output: 10))
+        // 历史事件不会产生通知，所以下一次收到的一定是有效的速率
+        await monitor.apply(LiveUpdate(events: [event("旧")]))
+        await monitor.apply(LiveUpdate(events: [live]))
+        #expect(await updates.next()?.rate?.isActive == true)
+        // 没有新数据时，到时间自动变为过期
+        #expect(await updates.next()?.rate?.isActive == false)
+        #expect((0.3...1.3).contains(Date().timeIntervalSince(now)))
+    }
+}

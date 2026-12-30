@@ -34,6 +34,7 @@ public actor LogIngestor {
     private var catalog: PricingCatalog
     private var records: [String: LogFileRecord]?
     private var lastJob: Task<ScanReport, any Error>?
+    private var onLive: (@Sendable (LiveUpdate) async -> Void)?
 
     public init(sources: [any SessionLogSource], store: UsageStore, catalog: PricingCatalog) {
         self.sources = sources
@@ -59,8 +60,14 @@ public actor LogIngestor {
     }
 
     /// 持续监听并写入，直到任务取消。会先做一次完整扫描。
-    /// - Parameter onScan: 每次有新内容写入后调用
-    public func watch(onScan: @escaping @Sendable (Result<ScanReport, any Error>) -> Void = { _ in }) async {
+    /// - Parameters:
+    ///   - onLive: 解析出新内容后立即调用，不等写入数据库
+    ///   - onScan: 每次有新内容写入后调用
+    public func watch(
+        onLive: (@Sendable (LiveUpdate) async -> Void)? = nil,
+        onScan: @escaping @Sendable (Result<ScanReport, any Error>) -> Void = { _ in }
+    ) async {
+        self.onLive = onLive
         let (changes, continuation) = AsyncStream.makeStream(of: DirectoryWatcher.Change.self)
         // 先开始监听再扫描，避免漏掉两者之间的变化
         let watcher = DirectoryWatcher(directories: roots.map(\.path)) { continuation.yield($0) }
@@ -88,18 +95,19 @@ public actor LogIngestor {
             continuation.finish()
         }
         timer.cancel()
+        self.onLive = nil
         withExtendedLifetime(watcher) {}
     }
 
     private func scan(paths: Set<String>) async throws -> ScanReport {
-        try await enqueue {
-            try await self.process(self.sources.flatMap { source in
-                paths.filter { path in
-                    source.canParse(URL(filePath: path))
-                        && Self.realRoots(of: source).contains { path.hasPrefix($0.path + "/") }
-                }.map { (source, $0) }
-            }, isFullScan: false)
+        let files = sources.flatMap { source -> [(any SessionLogSource, String)] in
+            let roots = Self.realRoots(of: source).map { $0.path + "/" }
+            return paths.filter { path in
+                source.canParse(URL(filePath: path)) && roots.contains { path.hasPrefix($0) }
+            }.map { (source, $0) }
         }
+        if files.isEmpty { return ScanReport() }
+        return try await enqueue { try await self.process(files, isFullScan: false) }
     }
 
     // MARK: - 执行
@@ -122,6 +130,18 @@ public actor LogIngestor {
         var report = ScanReport(files: files.count)
         let candidates = files.compactMap { Self.candidate($0.1, source: $0.0, known: known[$0.1]) }
 
+        if isFullScan, let onLive {
+            // 启动时没有新内容的文件，也可能正处于生成中
+            let recent = Date().timeIntervalSince1970 - LiveTracker.activityTimeout
+            let update = LiveUpdate(activities: Dictionary(files.compactMap { source, path in
+                known[path].flatMap { record in
+                    guard record.modifiedAt > recent else { return nil }
+                    return source.activity(of: URL(filePath: path), at: record.cursor).map { (path, $0) }
+                }
+            }, uniquingKeysWith: { first, _ in first }))
+            if !update.isEmpty { await onLive(update) }
+        }
+
         // 解析占用 CPU，限制并发数，避免影响其他程序
         let width = max(2, min(6, ProcessInfo.processInfo.activeProcessorCount / 2))
         try await withThrowingTaskGroup(of: (Candidate, ParsedBatch?).self) { group in
@@ -139,6 +159,7 @@ public actor LogIngestor {
                     report.failedFiles.append(candidate.path)
                     continue
                 }
+                if let onLive { await onLive(Self.liveUpdate(candidate.source, candidate.path, batch)) }
                 let record = LogFileRecord(
                     path: candidate.path, provider: candidate.source.provider, inode: candidate.inode,
                     size: candidate.size, modifiedAt: candidate.modifiedAt,
@@ -160,6 +181,16 @@ public actor LogIngestor {
         }
         records = updated
         return report
+    }
+
+    private static func liveUpdate(
+        _ source: any SessionLogSource, _ path: String, _ batch: ParsedBatch
+    ) -> LiveUpdate {
+        // 历史扫描会产生大量旧事件，提前去掉
+        let recent = Date() - LiveTracker.freshness
+        return LiveUpdate(
+            events: batch.events.filter { $0.endedAt >= recent },
+            activities: source.activity(of: URL(filePath: path), at: batch.cursor).map { [path: $0] } ?? [:])
     }
 
     private func priced(_ event: UsageEvent) -> PricedEvent {

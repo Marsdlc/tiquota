@@ -147,6 +147,8 @@ public protocol SessionLogSource: Sendable {
     func canParse(_ file: URL) -> Bool
     /// 从上次的位置继续解析，返回新事件和新位置。同一输入重复解析，结果必须相同。
     func parse(_ file: URL, from cursor: LogCursor?) throws -> ParsedBatch
+    /// 读到这个位置时会话所处的状态。不支持时返回 nil。
+    func activity(of file: URL, at cursor: LogCursor) -> SessionActivity?
 }
 ```
 
@@ -197,10 +199,14 @@ public struct TokenCounts: Sendable {    // 各项互不重叠
     public var reasoning: Int            // output 的子集，只用于展示
 }
 
-public enum SessionActivity: Sendable {
-    case generating(since: Date)
-    case runningTool(since: Date)
-    case idle
+public struct SessionActivity: Sendable { // 一个日志文件当前的状态
+    public let provider: ProviderID
+    public let sessionID: String
+    public let projectPath: String?
+    public let model: String?
+    public let phase: SessionPhase       // generating / runningTool / idle
+    public let since: Date               // 进入当前状态的时间
+    public let updatedAt: Date           // 最后一条日志的时间
 }
 ```
 
@@ -430,17 +436,24 @@ tok/min = 全部 token ÷ 响应耗时（秒）× 60
 - 每个样本活跃 8 秒。菜单栏显示活跃样本的合并速率：`输出 token 之和 ÷ 耗时之和`。
 - 超过 8 秒后数值变灰并保留，3 分钟后清除。
 - 历史扫描得到的事件不进入实时速率，只处理结束时间在最近 10 秒内的响应。
-- 耗时小于等于 0 或缺少开始时间的响应不参与计算。
+- 全部样本过期后，继续显示最后一刻的数值，不重新平均。
+- 没有输出、缺少开始时间或耗时不足 0.1 秒的响应不参与计算。
+- 同一响应分几次读到时，按去重键覆盖，不重复计算。
 
 ### 9.3 活动状态
 
 | 状态 | Claude | Codex |
 |---|---|---|
-| 生成中 | 有 `api-request`，之后还没有助手消息 | 任务开始或工具返回后，还没有用量记录 |
-| 执行工具 | 有 `call-started` 或工具调用，还没有结果 | 有工具调用，还没有输出 |
-| 空闲 | 回合结束，或 10 分钟没有新日志 | `task_complete`、`turn_aborted`，或 10 分钟没有新日志 |
+| 生成中 | `api-request`；没有请求记录的旧日志用用户输入或工具结果 | `task_started`、`user_message`，或工具全部返回 |
+| 执行工具 | 助手消息的 `stop_reason` 为 `tool_use` | `function_call`、`custom_tool_call` |
+| 空闲 | 其他 `stop_reason`、合成消息、用户中断，或 10 分钟没有新日志 | `task_complete`、`turn_aborted`，或 10 分钟没有新日志 |
 
-生成中显示“生成中，已 N 秒”，由界面计时，不需要读取日志。
+- Codex 并行调用多个工具时，全部返回后才算开始生成。
+- 状态随读取位置一起保存。应用启动时，从 10 分钟内有动静的文件恢复状态。
+- Claude 的子任务有单独的日志文件，但会话 ID 与主会话相同，合并成一行显示：优先显示正在生成的，其次是最近有动静的。
+- 用本机 1027 个历史文件检查，1015 个的最终状态为空闲；其余除当时正在运行的会话外，都是中途断开的旧会话，由 10 分钟规则排除（实测）。
+
+生成中显示“生成中，已 N 秒”，由界面计时，不需要读取日志。`LiveMonitor` 只在内容变化时通知，并自己安排过期时间，界面不需要轮询。
 
 ### 9.4 延迟目标
 
@@ -486,6 +499,7 @@ tok/min = 全部 token ÷ 响应耗时（秒）× 60
 | `tiquotactl quota [工具…] [--json]` | 查询一次额度，程序在 `.build/debug/` 下 |
 | `tiquotactl watch [工具…] [--every 分钟]` | 按频率持续查询 |
 | `tiquotactl usage [工具…] [--by 维度] [--days 天数]` | 读取日志并统计用量和成本 |
+| `tiquotactl live [工具…]` | 实时显示活跃会话和速率 |
 | `tiquotactl prices [模型…]` | 查看价格，`--update` 立即更新 |
 | `scripts/update-pricing.sh` | 更新随应用打包的备用价格 |
 | `scripts/bundle.sh` | 生成 `Tiquota.app` 并做 ad-hoc 签名 |
@@ -560,7 +574,13 @@ tok/min = 全部 token ÷ 响应耗时（秒）× 60
 
 ### 阶段 3：实时速率
 
-- [ ] 速率计算和活动状态
+数据层：
+
+- [x] 速率计算和活动状态，同时提供 tok/s 和 tok/min
+- [x] 实时监视器 `LiveMonitor`，命令行实时显示
+
+界面（待设计）：
+
 - [ ] 菜单栏速率、活跃会话列表
 - [ ] tok/s 与 tok/min 切换
 

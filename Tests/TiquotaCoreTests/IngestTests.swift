@@ -185,8 +185,16 @@ private struct TextSource: SessionLogSource {
     var parserVersion = 1
     let priceVendors = ["anthropic"]
     let roots: [URL]
+    var phase: SessionPhase?
 
     func canParse(_ file: URL) -> Bool { file.pathExtension == "txt" }
+
+    func activity(of file: URL, at cursor: LogCursor) -> SessionActivity? {
+        phase.map {
+            SessionActivity(
+                provider: provider, sessionID: "s", projectPath: nil, model: nil, phase: $0, since: start, updatedAt: start)
+        }
+    }
 
     func parse(_ file: URL, from cursor: LogCursor?) throws -> ParsedBatch {
         var events: [UsageEvent] = []
@@ -194,7 +202,7 @@ private struct TextSource: SessionLogSource {
         let offset = try LogReader.forEachLine(in: file, from: cursor?.offset ?? 0) { line in
             let parts = String(decoding: line, as: UTF8.self).split(separator: " ")
             guard parts.count == 3, let output = Int(parts[2]) else { skipped += 1; return }
-            events.append(event("\(parserVersion)-\(parts[0])", session: String(parts[1]), output: output, model: "claude-x"))
+            events.append(event("\(parserVersion)-\(parts[0])", session: String(parts[1]), output: output, at: -100_000_000, model: "claude-x"))
         }
         return ParsedBatch(events: events, cursor: LogCursor(offset: offset, state: Data()), skippedLines: skipped)
     }
@@ -311,6 +319,37 @@ private struct TextSource: SessionLogSource {
         }
     }
 
+    @Test func 实时更新只包含最近的响应和状态() async throws {
+        try await withDirectory { directory in
+            let file = directory.appending(path: "a.txt")
+            try Data("k1 s 1\n".utf8).write(to: file)
+            let store = try UsageStore(url: directory.appending(path: "db.sqlite"))
+            var source = TextSource(roots: [directory])
+            source.phase = .generating
+            func firstUpdate(_ ingestor: LogIngestor) async -> LiveUpdate? {
+                let (updates, continuation) = AsyncStream.makeStream(of: LiveUpdate.self)
+                let task = Task { await ingestor.watch(onLive: { continuation.yield($0) }) }
+                defer { task.cancel() }
+                var iterator = updates.makeAsyncIterator()
+                return await iterator.next()
+            }
+            // 首次扫描：响应是历史数据，只上报状态
+            let first = await firstUpdate(LogIngestor(sources: [source], store: store, catalog: catalog))
+            #expect(first?.events.isEmpty == true && first?.activities.values.map(\.phase) == [.generating])
+            // 重新启动后文件没有新内容，仍能恢复状态
+            let restored = await firstUpdate(LogIngestor(sources: [source], store: store, catalog: catalog))
+            #expect(restored?.activities.values.map(\.phase) == [.generating])
+            // 很久没有动静的文件不上报
+            try FileManager.default.setAttributes([.modificationDate: Date() - 3600], ofItemAtPath: file.path)
+            _ = try await LogIngestor(sources: [source], store: store, catalog: catalog).scan()
+            let ingestor = LogIngestor(sources: [source], store: store, catalog: catalog)
+            let task = Task { await ingestor.watch(onLive: { _ in Issue.record("不应该上报") }) }
+            try await Task.sleep(for: .milliseconds(300))
+            task.cancel()
+            await task.value
+        }
+    }
+
     @Test func 监听到变化后一秒内写入() async throws {
         try await withDirectory { directory in
             let logs = directory.appending(path: "logs/深层/目录")
@@ -321,7 +360,7 @@ private struct TextSource: SessionLogSource {
                 sources: [TextSource(roots: [directory.appending(path: "logs")])], store: store, catalog: catalog)
             let (reports, continuation) = AsyncStream.makeStream(of: Int.self)
             let task = Task {
-                await ingestor.watch { if case .success(let report) = $0 { continuation.yield(report.events) } }
+                await ingestor.watch(onScan: { if case .success(let report) = $0 { continuation.yield(report.events) } })
             }
             // 监听失效时及时结束，不等到 10 分钟后的完整扫描
             let watchdog = Task {

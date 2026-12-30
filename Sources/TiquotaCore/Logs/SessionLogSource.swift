@@ -35,4 +35,10 @@ public protocol SessionLogSource: Sendable {
     func canParse(_ file: URL) -> Bool
     /// 从上次的位置继续解析，返回新事件和新位置。同一输入重复解析，结果必须相同。
     func parse(_ file: URL, from cursor: LogCursor?) throws -> ParsedBatch
+    /// 读到这个位置时会话所处的状态。不支持时返回 nil。
+    func activity(of file: URL, at cursor: LogCursor) -> SessionActivity?
+}
+
+extension SessionLogSource {
+    public func activity(of file: URL, at cursor: LogCursor) -> SessionActivity? { nil }
 }

@@ -10,6 +10,7 @@ let usage = """
       tiquotactl watch [工具…] [--every 分钟]    按频率持续查询额度，Ctrl-C 结束
       tiquotactl usage [工具…] [--by 维度] [--days 天数]
                                                  读取本地日志并统计用量和成本
+      tiquotactl live [工具…]                    实时显示活跃会话和 token 速率，Ctrl-C 结束
       tiquotactl prices [模型…]                  查看价格
       tiquotactl prices --update                 立即更新价格表
       tiquotactl reconcile                       与 Claude 日志里的官方成本对账
@@ -96,6 +97,9 @@ do {
 
     case "usage":
         try await UsageCommand.run(providers: providers, grouping: grouping, days: days)
+
+    case "live":
+        try await LiveCommand.run(providers: providers)
 
     case "prices":
         try await PricesCommand.run(names: modelNames, update: updatesPrices, fallbackPath: fallbackPath)

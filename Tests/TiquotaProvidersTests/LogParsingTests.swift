@@ -14,6 +14,21 @@ private func withLog(_ name: String, _ lines: [String], _ body: (URL) throws -> 
     try body(file)
 }
 
+/// 每次多写一行并继续解析，返回每一行之后的状态。
+private func phases(_ source: any SessionLogSource, _ lines: [String], name: String) throws -> [SessionPhase?] {
+    var result: [SessionPhase?] = []
+    var cursor: LogCursor?
+    try withLog(name, []) { file in
+        for count in 1...lines.count {
+            try Data(lines.prefix(count).map { $0 + "\n" }.joined().utf8).write(to: file)
+            let next = try source.parse(file, from: cursor).cursor
+            cursor = next
+            result.append(source.activity(of: file, at: next)?.phase)
+        }
+    }
+    return result
+}
+
 /// 每次只多给一行，检查分段读取合并后与一次读完相同。
 private func parseLineByLine(_ source: any SessionLogSource, _ lines: [String], name: String) throws -> [UsageEvent] {
     var events: [UsageEvent] = []
@@ -124,6 +139,40 @@ private func parseLineByLine(_ source: any SessionLogSource, _ lines: [String], 
         try withLog("s.jsonl", [bad, "不是 JSON", assistant("m", 1)]) { file throws in
             let batch = try source.parse(file, from: nil)
             #expect(batch.skippedLines == 1 && batch.events.count == 1)
+        }
+    }
+
+    private func stopped(_ reason: String, _ second: Int, model: String = "claude-x") -> String {
+        assistant("m\(second)", second, model: model).replacing(#""content":"#, with: #""stop_reason":"\#(reason)","content":"#)
+    }
+
+    @Test func 会话状态() throws {
+        let interrupted = #"{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]},"timestamp":"\#(time(9))"}"#
+        let lines = [
+            request("r", 1), stopped("tool_use", 3), user(4), request("r2", 5), stopped("end_turn", 6),
+            request("r3", 7), stopped("tool_use", 8), interrupted, request("r4", 10), stopped("stop_sequence", 11, model: "<synthetic>"),
+        ]
+        try withLog("s.jsonl", lines) { file throws in
+            let activity = try #require(source.activity(of: file, at: source.parse(file, from: nil).cursor))
+            #expect(activity == SessionActivity(
+                provider: .claude, sessionID: "s", projectPath: "/p", model: nil,
+                phase: .idle, since: date(11), updatedAt: date(11)))
+        }
+        #expect(try phases(source, lines, name: "s.jsonl") == [
+            .generating, .runningTool, .runningTool, .generating, .idle, .generating, .runningTool, .idle, .generating, .idle,
+        ])
+    }
+
+    @Test func 发出请求时就能知道模型() throws {
+        let line = request("r", 1).replacing(#""id":"#, with: #""params":{"model":"claude-y"},"id":"#)
+        try withLog("s.jsonl", [line]) { file throws in
+            #expect(try source.activity(of: file, at: source.parse(file, from: nil).cursor)?.model == "claude-y")
+        }
+    }
+
+    @Test func 旧日志用输入判断生成中() throws {
+        try withLog("s.jsonl", [user(1)]) { file throws in
+            #expect(try source.activity(of: file, at: source.parse(file, from: nil).cursor)?.phase == .generating)
         }
     }
 
@@ -260,6 +309,28 @@ private func parseLineByLine(_ source: any SessionLogSource, _ lines: [String], 
         ])
         #expect(events.map(\.priceTags) == [["priority"], [], [], []])
         #expect(events.last?.key == "g" && events.last?.model == "luna" && events.last?.startedAt == nil)
+    }
+
+    @Test func 会话状态() throws {
+        func item(_ second: Int, _ type: String) -> String { line(second, "response_item", #"{"type":"\#(type)"}"#) }
+        func message(_ second: Int, _ type: String) -> String { line(second, "event_msg", #"{"type":"\#(type)"}"#) }
+        let lines = [
+            message(1, "task_started"), item(2, "function_call"), item(2, "custom_tool_call"), record("r1", 2, usage(1, 0, 1)),
+            // 两个工具并行，全部返回后才算开始生成
+            item(4, "custom_tool_call_output"), item(6, "function_call_output"), record("r2", 8, usage(1, 0, 1)),
+            message(8, "task_complete"), message(9, "task_started"), item(10, "function_call"), message(11, "turn_aborted"),
+            message(12, "task_started"),
+        ]
+        #expect(try phases(source, lines, name: name) == [
+            .generating, .runningTool, .runningTool, .runningTool, .runningTool, .generating, .generating,
+            .idle, .generating, .runningTool, .idle, .generating,
+        ])
+    }
+
+    @Test func 归档的会话没有实时状态() throws {
+        let cursor = LogCursor(offset: 0, state: Data(#"{"awaitsCount":false,"resets":0,"phase":{"phase":"generating","since":0,"updatedAt":0}}"#.utf8))
+        #expect(source.activity(of: URL(filePath: "/a.jsonl"), at: cursor)?.phase == .generating)
+        #expect(source.activity(of: URL(filePath: "/a.jsonl.zst"), at: cursor) == nil)
     }
 
     @Test func 没有会话信息时使用文件名() throws {

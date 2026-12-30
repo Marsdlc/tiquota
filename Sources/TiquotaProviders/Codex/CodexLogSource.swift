@@ -67,6 +67,9 @@ public struct CodexLogSource: SessionLogSource {
         /// 刚处理过新格式记录，下一条旧格式计数是它的重复
         var awaitsCount = false
         var requestAt: Date?
+        var phase: PhaseTracker?
+        /// 已调用但还没有返回结果的工具数
+        var pendingCalls: Int?
     }
 
     private struct Line<Payload: Decodable>: Decodable {
@@ -114,6 +117,8 @@ public struct CodexLogSource: SessionLogSource {
         }
         var events: [UsageEvent] = []
         var skipped = 0
+        var phase = state.phase ?? PhaseTracker()
+        var pendingCalls = state.pendingCalls ?? 0
 
         func decode<T: Decodable>(_ type: T.Type, _ line: UnsafeRawBufferPointer) -> T? {
             let value = (try? decoder.decode(Line<T>.self, from: line.data))?.payload
@@ -134,6 +139,7 @@ public struct CodexLogSource: SessionLogSource {
                 if line.contains("token_usage") { skipped += 1 }
                 return
             }
+            phase.touch(header.timestamp)
             switch header.type {
             case "token_usage_record":
                 guard let record = decode(UsageRecord.self, line), let at = header.timestamp else { return }
@@ -184,17 +190,38 @@ public struct CodexLogSource: SessionLogSource {
                     state.tier = decode(SettingsApplied.self, line)?.thread_settings.service_tier
                 case "task_started", "user_message":
                     state.requestAt = header.timestamp ?? state.requestAt
+                    if header.payloadType == "task_started" { pendingCalls = 0 }
+                    phase.enter(.generating, at: header.timestamp)
+                case "function_call", "custom_tool_call":
+                    pendingCalls += 1
+                    phase.enter(.runningTool, at: header.timestamp)
                 case let type where type.hasSuffix("_output"):
-                    // 工具返回后开始新一轮请求
+                    // 工具全部返回后开始新一轮请求
                     state.requestAt = header.timestamp ?? state.requestAt
+                    pendingCalls = max(pendingCalls - 1, 0)
+                    if pendingCalls == 0 { phase.enter(.generating, at: header.timestamp) }
+                case "task_complete", "turn_aborted":
+                    pendingCalls = 0
+                    phase.enter(.idle, at: header.timestamp)
                 default: break
                 }
             default: break
             }
         }
+        state.phase = phase
+        state.pendingCalls = pendingCalls
         return ParsedBatch(
             events: events, cursor: LogCursor(offset: offset, state: try JSONEncoder().encode(state)),
             skippedLines: skipped)
+    }
+
+    public func activity(of file: URL, at cursor: LogCursor) -> SessionActivity? {
+        // 归档的会话已经结束
+        guard file.pathExtension != "zst", let state = try? JSONDecoder().decode(State.self, from: cursor.state),
+              let phase = state.phase, let since = phase.since, let updatedAt = phase.updatedAt else { return nil }
+        return SessionActivity(
+            provider: provider, sessionID: state.sessionID ?? Self.sessionID(from: file),
+            projectPath: state.project, model: state.model, phase: phase.phase, since: since, updatedAt: updatedAt)
     }
 
     /// `priority` 等服务等级的单价不同；默认等级不加标记。
