@@ -1,0 +1,237 @@
+import Foundation
+import Testing
+@testable import TiquotaCore
+@testable import TiquotaProviders
+
+private func time(_ second: Int) -> String { String(format: "2026-12-30T12:00:%02d.500Z", second) }
+private func date(_ second: Int) -> Date { LogTimestamp.parse(time(second))! }
+
+private func withLog(_ name: String, _ lines: [String], _ body: (URL) throws -> Void) throws {
+    let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString).appending(path: name)
+    try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+    try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: file)
+    try body(file)
+}
+
+/// 每次只多给一行，检查分段读取合并后与一次读完相同。
+private func parseLineByLine(_ source: any SessionLogSource, _ lines: [String], name: String) throws -> [UsageEvent] {
+    var events: [UsageEvent] = []
+    var cursor: LogCursor?
+    try withLog(name, []) { file throws in
+        try Data().write(to: file)
+        for line in lines {
+            let handle = try FileHandle(forWritingTo: file)
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data((line + "\n").utf8))
+            try handle.close()
+            let batch = try source.parse(file, from: cursor)
+            cursor = batch.cursor
+            events += batch.events
+        }
+    }
+    return events
+}
+
+@Suite struct ClaudeLogTests {
+    private let source = ClaudeLogSource(configDirectory: URL(filePath: "/config"))
+
+    private func request(_ id: String, _ second: Int) -> String {
+        #"{"type":"api-request","sessionId":"s","id":"\#(id)","timestamp":"\#(time(second))"}"#
+    }
+
+    private func assistant(
+        _ id: String, _ second: Int, ref: String = "r", output: Int = 50, model: String = "claude-x",
+        cwd: String = "/p", extra: String = ""
+    ) -> String {
+        #"""
+        {"parentUuid":"u","cwd":"\#(cwd)","sessionId":"s","message":{"id":"\#(id)","model":"\#(model)","content":[{"type":"text","text":"正文 \"type\":\"user\""}],"usage":{"input_tokens":3,"cache_read_input_tokens":100,"cache_creation_input_tokens":30,"cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20},"output_tokens":\#(output),"output_tokens_details":{"thinking_tokens":5}\#(extra)}},"requestId":"q","requestRef":"\#(ref)","type":"assistant","timestamp":"\#(time(second))"}
+        """#
+    }
+
+    private func user(_ second: Int) -> String {
+        #"{"cwd":"/p","type":"user","message":{"content":"你好"},"timestamp":"\#(time(second))"}"#
+    }
+
+    @Test func 多行响应只统计一次() throws {
+        let lines = [user(0), request("r", 1), assistant("m", 3), assistant("m", 4), assistant("m", 6)]
+        try withLog("s.jsonl", lines) { file throws in
+            let batch = try source.parse(file, from: nil)
+            #expect(batch.events == [UsageEvent(
+                provider: .claude, key: "m:q", sessionID: "s", projectPath: "/p", model: "claude-x",
+                startedAt: date(1), endedAt: date(6),
+                tokens: TokenCounts(input: 3, cacheRead: 100, cacheWrite: 10, cacheWrite1h: 20, output: 50, reasoning: 5))])
+            #expect(batch.skippedLines == 0)
+        }
+    }
+
+    @Test func 分段读取时保留状态() throws {
+        let events = try parseLineByLine(
+            source, [user(0), request("r", 1), assistant("m", 3), assistant("m", 6)], name: "s.jsonl")
+        // 两段各产生一份，由数据库按键合并
+        #expect(events.map(\.key) == ["m:q", "m:q"])
+        #expect(events.map(\.startedAt) == [date(1), date(1)])
+        #expect(events.map(\.projectPath) == ["/p", "/p"])
+    }
+
+    @Test func 按请求编号配对开始时间() throws {
+        let lines = [request("a", 1), request("b", 5), assistant("m1", 8, ref: "a"), assistant("m2", 9, ref: "b")]
+        try withLog("s.jsonl", lines) { file throws in
+            #expect(try source.parse(file, from: nil).events.map(\.startedAt) == [date(1), date(5)])
+        }
+    }
+
+    @Test func 旧日志没有请求记录时使用输入时间() throws {
+        try withLog("s.jsonl", [user(2), assistant("m", 4)]) { file throws in
+            #expect(try source.parse(file, from: nil).events.map(\.startedAt) == [date(2)])
+        }
+        try withLog("s.jsonl", [assistant("m", 4)]) { file throws in
+            #expect(try source.parse(file, from: nil).events.map(\.startedAt) == [nil])
+        }
+    }
+
+    @Test func 忽略合成消息并识别价格标记() throws {
+        let lines = [
+            assistant("m1", 1, model: "<synthetic>"),
+            assistant("m2", 2, extra: #","speed":"fast","inference_geo":"us""#),
+            assistant("m3", 3, extra: #","speed":"standard","inference_geo":"global""#),
+        ]
+        try withLog("s.jsonl", lines) { file throws in
+            #expect(try source.parse(file, from: nil).events.map(\.priceTags) == [["fast", "us"], []])
+        }
+    }
+
+    @Test func 切换目录后仍归到开始时的项目() throws {
+        try withLog("s.jsonl", [assistant("m1", 1), assistant("m2", 2, cwd: "/p/sub")]) { file throws in
+            #expect(try source.parse(file, from: nil).events.map(\.projectPath) == ["/p", "/p"])
+        }
+    }
+
+    @Test func 无法解析的用量会计数() throws {
+        let bad = #"{"type":"assistant","timestamp":123,"message":{"usage":{"output_tokens":5}}}"#
+        try withLog("s.jsonl", [bad, "不是 JSON", assistant("m", 1)]) { file throws in
+            let batch = try source.parse(file, from: nil)
+            #expect(batch.skippedLines == 1 && batch.events.count == 1)
+        }
+    }
+
+    @Test func 日志目录() {
+        #expect(source.roots.map(\.path) == ["/config/projects"])
+        #expect(source.canParse(URL(filePath: "/a/b.jsonl")) && !source.canParse(URL(filePath: "/a/b.json")))
+    }
+}
+
+@Suite struct CodexLogTests {
+    private let source = CodexLogSource(home: URL(filePath: "/codex"))
+    private let name = "rollout-2026-12-30T12-00-00-01a2c4aa-299a-7d22-906b-100d09295c4e.jsonl"
+
+    private func line(_ second: Int, _ type: String, _ payload: String) -> String {
+        #"{"timestamp":"\#(time(second))","type":"\#(type)","payload":\#(payload)}"#
+    }
+    private func meta(_ id: String = "s", fork: String? = nil, cwd: String = "/p") -> String {
+        let fork = fork.map { #","forked_from_id":"\#($0)""# } ?? ""
+        return line(0, "session_meta", #"{"id":"\#(id)","cwd":"\#(cwd)"\#(fork)}"#)
+    }
+    private func model(_ model: String) -> String { line(0, "turn_context", #"{"model":"\#(model)","cwd":"/p/sub"}"#) }
+    private func tier(_ tier: String) -> String {
+        line(0, "event_msg", #"{"type":"thread_settings_applied","thread_settings":{"service_tier":\#(tier)}}"#)
+    }
+    private func usage(_ input: Int, _ cached: Int, _ output: Int) -> String {
+        #"{"input_tokens":\#(input),"cached_input_tokens":\#(cached),"cache_write_input_tokens":0,"output_tokens":\#(output),"reasoning_output_tokens":1,"total_tokens":\#(input + output)}"#
+    }
+    private func record(_ id: String, _ second: Int, _ usage: String, model: String? = nil) -> String {
+        let model = model.map { #","model":"\#($0)""# } ?? ""
+        return line(second, "token_usage_record", #"{"response_id":"\#(id)","usage":\#(usage)\#(model)}"#)
+    }
+    private func count(_ second: Int, total: String, last: String) -> String {
+        line(second, "event_msg", #"{"type":"token_count","info":{"total_token_usage":\#(total),"last_token_usage":\#(last)}}"#)
+    }
+    private func output(_ second: Int) -> String {
+        line(second, "response_item", #"{"type":"function_call_output","output":"内容"}"#)
+    }
+
+    private func parse(_ lines: [String]) throws -> [UsageEvent] {
+        var events: [UsageEvent] = []
+        try withLog(name, lines) { file throws in
+            let batch = try source.parse(file, from: nil)
+            #expect(batch.skippedLines == 0)
+            events = batch.events
+        }
+        // 分段读取的结果必须相同
+        #expect(try parseLineByLine(source, lines, name: name) == events)
+        return events
+    }
+
+    @Test func 新格式() throws {
+        let events = try parse([
+            meta(), model("gpt-x"), line(1, "event_msg", #"{"type":"task_started"}"#),
+            record("r1", 3, usage(100, 60, 10)), count(3, total: usage(100, 60, 10), last: usage(100, 60, 10)),
+            output(5), output(6),
+            record("r2", 9, usage(200, 100, 20), model: "gpt-y"), count(9, total: usage(300, 160, 30), last: usage(200, 100, 20)),
+            record("r3", 12, usage(1, 0, 1)),
+        ])
+        #expect(events.map(\.key) == ["r1", "r2", "r3"])
+        #expect(events.map(\.model) == ["gpt-x", "gpt-y", "gpt-x"])
+        #expect(events.map(\.startedAt) == [date(1), date(6), nil])
+        #expect(events.map(\.projectPath) == ["/p", "/p", "/p"])
+        #expect(events[0].tokens == TokenCounts(input: 40, cacheRead: 60, output: 10, reasoning: 1))
+    }
+
+    @Test func 旧格式使用累计差值() throws {
+        let events = try parse([
+            meta(), model("gpt-x"),
+            // 继续之前的会话：累计值包含历史，只算最近一次
+            count(1, total: usage(1000, 500, 100), last: usage(100, 50, 10)),
+            count(2, total: usage(1000, 500, 100), last: usage(100, 50, 10)),   // 重复通知
+            count(3, total: usage(1300, 600, 150), last: usage(200, 50, 25)),   // 中间漏了一次
+            count(4, total: usage(80, 0, 5), last: usage(80, 0, 5)),            // 计数重置
+            line(5, "event_msg", #"{"type":"token_count","info":null}"#),
+        ])
+        #expect(events.map(\.tokens.output) == [10, 50, 5])
+        #expect(events.map(\.tokens.input) == [50, 200, 80])
+        #expect(Set(events.map(\.key)).count == 3)
+    }
+
+    @Test func 会话中途升级到新格式() throws {
+        let events = try parse([
+            meta(), model("gpt-x"),
+            count(1, total: usage(100, 0, 10), last: usage(100, 0, 10)),
+            record("r2", 2, usage(50, 0, 5)), count(2, total: usage(150, 0, 15), last: usage(50, 0, 5)),
+        ])
+        #expect(events.map(\.tokens.output) == [10, 5])
+    }
+
+    @Test func 分叉会话复制的历史使用相同的键() throws {
+        let history = count(1, total: usage(100, 0, 10), last: usage(100, 0, 10))
+        let parent = try parse([meta("a"), model("m"), history])
+        let child = try parse([meta("b", fork: "a", cwd: "/q"), meta("a"), model("m"), history])
+        #expect(parent.map(\.key) == child.map(\.key))
+        #expect(child.map(\.sessionID) == ["b"] && child.map(\.projectPath) == ["/q"])
+    }
+
+    @Test func 服务等级和自动审查() throws {
+        let guardian = line(4, "event_msg", """
+            {"type":"raw_response_completed","response_id":"g","guardian":{"model":"luna"},"token_usage":\(usage(9, 0, 2))}
+            """)
+        let events = try parse([
+            meta(), model("m"), tier(#""priority""#), record("r1", 1, usage(1, 0, 1)),
+            tier(#""default""#), record("r2", 2, usage(1, 0, 1)), tier("null"), record("r3", 3, usage(1, 0, 1)), guardian,
+        ])
+        #expect(events.map(\.priceTags) == [["priority"], [], [], []])
+        #expect(events.last?.key == "g" && events.last?.model == "luna" && events.last?.startedAt == nil)
+    }
+
+    @Test func 没有会话信息时使用文件名() throws {
+        #expect(try parse([record("r", 1, usage(1, 0, 1))]).map(\.sessionID) == ["01a2c4aa-299a-7d22-906b-100d09295c4e"])
+    }
+
+    @Test func 正文中的同名文字不会误判() throws {
+        let text = line(1, "response_item", #"{"type":"message","text":"{\"type\":\"token_usage_record\"}"}"#)
+        #expect(try parse([meta(), text]).isEmpty)
+    }
+
+    @Test func 支持的文件() {
+        #expect(source.canParse(URL(filePath: "/a.jsonl")) && source.canParse(URL(filePath: "/a.jsonl.zst")))
+        #expect(!source.canParse(URL(filePath: "/a.json")) && !source.canParse(URL(filePath: "/a.jsonl.tmp")))
+    }
+}

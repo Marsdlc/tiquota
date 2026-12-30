@@ -1,0 +1,287 @@
+import Foundation
+import Testing
+@testable import TiquotaCore
+
+private let sample = ProviderID(rawValue: "sample")
+private let start = Date(timeIntervalSince1970: 1_800_000_000)
+
+private func event(
+    _ key: String, session: String = "s1", output: Int = 10, at offset: TimeInterval = 0,
+    startedAt: Date? = nil, model: String = "m", project: String? = "/p"
+) -> UsageEvent {
+    UsageEvent(
+        provider: sample, key: key, sessionID: session, projectPath: project, model: model,
+        startedAt: startedAt, endedAt: start + offset, tokens: TokenCounts(input: 100, output: output))
+}
+
+private func record(_ path: String, version: Int = 1) -> LogFileRecord {
+    LogFileRecord(
+        path: path, provider: sample, inode: .max, size: 1, modifiedAt: 1.25, parserVersion: version,
+        cursor: LogCursor(offset: 7, state: Data([1, 2])))
+}
+
+private func withDirectory(_ body: (URL) async throws -> Void) async throws {
+    let base = FileManager.default.temporaryDirectory.appending(path: "tiquota-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: base) }
+    try await body(base)
+}
+
+@Suite struct UsageStoreTests {
+    private func commit(_ store: UsageStore, _ path: String, _ events: [UsageEvent], usd: Double? = 1, replacing: Bool = false) async throws {
+        try await store.commit(
+            record(path), events: events.map { PricedEvent(event: $0, usd: usd, priceRevision: usd.map { "v\($0)" }) },
+            replacing: replacing)
+    }
+
+    @Test func 重复写入结果不变且重启后可读取() async throws {
+        try await withDirectory { directory in
+            let url = directory.appending(path: "sub/db.sqlite")
+            let store = try UsageStore(url: url)
+            try await commit(store, "/a", [event("1"), event("2")])
+            try await commit(store, "/a", [event("1"), event("2")])
+            let reopened = try UsageStore(url: url)
+            let rows = try await reopened.summarize(by: .provider)
+            #expect(rows.map(\.requests) == [2] && rows[0].usd == 2 && rows[0].tokens.output == 20)
+            #expect(try await reopened.fileRecords() == ["/a": record("/a")])
+        }
+    }
+
+    @Test func 同一响应分两次写入时取完整的一份() async throws {
+        try await withDirectory { directory in
+            let store = try UsageStore(url: directory.appending(path: "db"))
+            try await commit(store, "/a", [event("1", output: 10, at: 5, startedAt: start)], usd: 1)
+            try await commit(store, "/a", [event("1", output: 30, at: 9)], usd: 3)
+            try await commit(store, "/a", [event("1", output: 20, at: 7)], usd: 2)
+            let row = try #require(try await store.summarize(by: .session).first)
+            #expect(row.tokens.output == 30 && row.usd == 3 && row.lastUsedAt == start + 9)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func 分叉复制的历史归最早的会话(reversed: Bool) async throws {
+        try await withDirectory { directory in
+            let store = try UsageStore(url: directory.appending(path: "db"))
+            let events = [event("1", session: "原会话", at: 0), event("1", session: "分叉", at: 60)]
+            for item in reversed ? events.reversed() : events { try await commit(store, "/" + item.sessionID, [item]) }
+            #expect(try await store.summarize(by: .session).map(\.key) == ["原会话"])
+        }
+    }
+
+    @Test func 调价不影响已有成本() async throws {
+        try await withDirectory { directory in
+            let store = try UsageStore(url: directory.appending(path: "db"))
+            try await commit(store, "/a", [event("1")], usd: 1)
+            try await commit(store, "/a", [event("1")], usd: 5)
+            #expect(try await store.summarize(by: .provider)[0].usd == 1)
+        }
+    }
+
+    @Test func 未定价单独计数并可补算() async throws {
+        try await withDirectory { directory in
+            let store = try UsageStore(url: directory.appending(path: "db"))
+            try await commit(store, "/a", [event("1")], usd: 1)
+            try await commit(store, "/b", [event("2", model: "new")], usd: nil)
+            let before = try await store.summarize(by: .provider)[0]
+            #expect(before.usd == 1 && before.unpricedRequests == 1)
+            let count = try await store.priceMissing { _, model, tokens, _ in
+                model == "new" ? (Double(tokens.output), "v2") : nil
+            }
+            let after = try await store.summarize(by: .provider)[0]
+            #expect(count == 1 && after.usd == 11 && after.unpricedRequests == 0)
+        }
+    }
+
+    @Test func 解析规则变化时替换旧事件() async throws {
+        try await withDirectory { directory in
+            let store = try UsageStore(url: directory.appending(path: "db"))
+            try await commit(store, "/a", [event("旧键")])
+            try await commit(store, "/b", [event("其他文件")])
+            try await commit(store, "/a", [event("新键")], replacing: true)
+            #expect(try await store.summarize(by: .provider)[0].requests == 2)
+        }
+    }
+
+    @Test func 按本地自然日分组() async throws {
+        try await withDirectory { directory in
+            let store = try UsageStore(url: directory.appending(path: "db"))
+            let midnight = Calendar.current.startOfDay(for: start)
+            let before = midnight.timeIntervalSince(start) - 1, after = midnight.timeIntervalSince(start) + 1
+            try await commit(store, "/a", [event("1", at: before), event("2", at: after), event("3", at: after + 5)])
+            #expect(try await store.summarize(by: .day).map(\.requests) == [1, 2])
+            #expect(try await store.summarize(by: .day, from: midnight).map(\.requests) == [2])
+            #expect(try await store.summarize(by: .day, to: midnight).map(\.requests) == [1])
+            #expect(try await store.summarize(by: .day, providers: [ProviderID(rawValue: "x")]).isEmpty)
+        }
+    }
+
+    @Test func 多个连接同时新建数据库() async throws {
+        for _ in 0..<10 {
+            try await withDirectory { directory in
+                let url = directory.appending(path: "db")
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    for index in 0..<6 {
+                        group.addTask {
+                            let store = try UsageStore(url: url)
+                            try await store.commit(
+                                record("/\(index)"), events: [PricedEvent(event: event("\(index)"), usd: 1, priceRevision: "v")],
+                                replacing: false)
+                        }
+                    }
+                    try await group.waitForAll()
+                }
+                #expect(try await UsageStore(url: url).summarize(by: .provider)[0].requests == 6)
+            }
+        }
+    }
+
+    @Test func 拒绝打开更新版本的数据库() async throws {
+        try await withDirectory { directory in
+            let url = directory.appending(path: "db")
+            _ = try UsageStore(url: url)
+            try SQLiteDatabase(path: url.path).execute("PRAGMA user_version = 99")
+            #expect(throws: SQLiteError.self) { try UsageStore(url: url) }
+        }
+    }
+}
+
+/// 每行格式为 `键 会话 输出`。
+private struct TextSource: SessionLogSource {
+    let provider = sample
+    var parserVersion = 1
+    let priceVendors = ["anthropic"]
+    let roots: [URL]
+
+    func canParse(_ file: URL) -> Bool { file.pathExtension == "txt" }
+
+    func parse(_ file: URL, from cursor: LogCursor?) throws -> ParsedBatch {
+        var events: [UsageEvent] = []
+        var skipped = 0
+        let offset = try LogReader.forEachLine(in: file, from: cursor?.offset ?? 0) { line in
+            let parts = String(decoding: line, as: UTF8.self).split(separator: " ")
+            guard parts.count == 3, let output = Int(parts[2]) else { skipped += 1; return }
+            events.append(event("\(parserVersion)-\(parts[0])", session: String(parts[1]), output: output, model: "claude-x"))
+        }
+        return ParsedBatch(events: events, cursor: LogCursor(offset: offset, state: Data()), skippedLines: skipped)
+    }
+}
+
+@Suite(.timeLimit(.minutes(1))) struct LogIngestorTests {
+    private let catalog = PricingCatalog(tables: [PriceTable(source: .liteLLM, fetchedAt: start, models: [
+        ModelPrice(vendor: "anthropic", model: "claude-x", standard: PriceSchedule(base: PriceRates(input: 0, output: 1_000_000))),
+    ])])
+
+    private func append(_ text: String, to file: URL) throws {
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(text.utf8))
+        try handle.close()
+    }
+
+    @Test func 增量读取截断移动和删除() async throws {
+        try await withDirectory { directory in
+            let logs = directory.appending(path: "logs"), archive = directory.appending(path: "archive")
+            for url in [logs, archive] { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
+            let file = logs.appending(path: "a.txt")
+            try Data("k1 s 1\nk2 s 2\n坏行\nk3 s".utf8).write(to: file)
+            try Data("忽略".utf8).write(to: logs.appending(path: "b.log"))
+
+            let store = try UsageStore(url: directory.appending(path: "db"))
+            let source = TextSource(roots: [logs, archive, directory.appending(path: "不存在")])
+            let ingestor = LogIngestor(sources: [source], store: store, catalog: catalog)
+            #expect(try await ingestor.scan() == ScanReport(files: 1, parsedFiles: 1, events: 2, skippedLines: 1))
+            #expect(try await ingestor.scan().parsedFiles == 0)
+
+            // 只读取新增部分
+            try append(" 3\n", to: file)
+            #expect(try await ingestor.scan() == ScanReport(files: 1, parsedFiles: 1, events: 1))
+            func usd() async throws -> Double { try await store.summarize(by: .provider).first?.usd ?? 0 }
+            #expect(try await usd() == 6)
+
+            // 重新启动后不重复读取
+            let restarted = LogIngestor(sources: [source], store: store, catalog: catalog)
+            #expect(try await restarted.scan().parsedFiles == 0)
+
+            // 截断后从头解析，结果不变
+            try Data("k1 s 1\n".utf8).write(to: file)
+            #expect(try await restarted.scan().events == 1)
+            #expect(try await usd() == 6)
+
+            // 归档移动后不重复统计
+            try FileManager.default.moveItem(at: file, to: archive.appending(path: "a.txt"))
+            #expect(try await restarted.scan().parsedFiles == 1)
+            #expect(try await usd() == 6)
+            #expect(try await store.fileRecords().count == 1)
+
+            // 源日志删除后，统计仍然保留
+            try FileManager.default.removeItem(at: archive.appending(path: "a.txt"))
+            #expect(try await restarted.scan().files == 0)
+            #expect(try await store.fileRecords().isEmpty)
+            #expect(try await usd() == 6)
+        }
+    }
+
+    @Test func 解析器升级后重新解析() async throws {
+        try await withDirectory { directory in
+            let logs = directory.appending(path: "logs")
+            try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+            try Data("k1 s 1\n".utf8).write(to: logs.appending(path: "a.txt"))
+            let store = try UsageStore(url: directory.appending(path: "db"))
+            var source = TextSource(roots: [logs])
+            _ = try await LogIngestor(sources: [source], store: store, catalog: catalog).scan()
+            source.parserVersion = 2
+            #expect(try await LogIngestor(sources: [source], store: store, catalog: catalog).scan().parsedFiles == 1)
+            #expect(try await store.summarize(by: .provider).map(\.requests) == [1])
+        }
+    }
+
+    @Test func 无法读取的文件会重试() async throws {
+        try await withDirectory { directory in
+            let file = directory.appending(path: "a.txt")
+            try Data("k1 s 1\n".utf8).write(to: file)
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+            let store = try UsageStore(url: directory.appending(path: "db.sqlite"))
+            let ingestor = LogIngestor(sources: [TextSource(roots: [directory])], store: store, catalog: catalog)
+            #expect(try await ingestor.scan().failedFiles.count == 1)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            #expect(try await ingestor.scan().events == 1)
+        }
+    }
+
+    @Test func 补上价格后自动补算() async throws {
+        try await withDirectory { directory in
+            try Data("k1 s 1\n".utf8).write(to: directory.appending(path: "a.txt"))
+            let store = try UsageStore(url: directory.appending(path: "db.sqlite"))
+            let ingestor = LogIngestor(
+                sources: [TextSource(roots: [directory])], store: store, catalog: PricingCatalog(tables: []))
+            _ = try await ingestor.scan()
+            #expect(try await store.summarize(by: .provider)[0].unpricedRequests == 1)
+            #expect(try await ingestor.setCatalog(catalog) == 1)
+            #expect(try await store.summarize(by: .provider)[0].usd == 1)
+        }
+    }
+
+    @Test func 监听到变化后一秒内写入() async throws {
+        try await withDirectory { directory in
+            let logs = directory.appending(path: "logs/深层/目录")
+            try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+            let store = try UsageStore(url: directory.appending(path: "db"))
+            let ingestor = LogIngestor(
+                sources: [TextSource(roots: [directory.appending(path: "logs")])], store: store, catalog: catalog)
+            let (reports, continuation) = AsyncStream.makeStream(of: Int.self)
+            let task = Task {
+                await ingestor.watch { if case .success(let report) = $0 { continuation.yield(report.events) } }
+            }
+            // 等首次扫描和监听就绪
+            try await Task.sleep(for: .milliseconds(500))
+            let begin = ContinuousClock.now
+            try Data("k1 s 1\n".utf8).write(to: logs.appending(path: "a.txt"))
+            var iterator = reports.makeAsyncIterator()
+            #expect(await iterator.next() == 1)
+            #expect(ContinuousClock.now - begin < .seconds(1))
+            #expect(try await store.summarize(by: .provider)[0].usd == 1)
+            task.cancel()
+            await task.value
+        }
+    }
+}

@@ -61,14 +61,11 @@ public actor CommandEnvironment {
 
     /// 子进程使用的环境变量。`executable` 所在目录会放在 `PATH` 最前面。
     public func variables(for executable: URL) async -> [String: String] {
-        var shell = await shellEnvironment()
-        // 代理变量大小写都有效，必须整组取自同一来源，否则会出现两套代理混用
-        if base.contains(where: { Self.proxyKeys.contains($0.key) }) {
-            shell = shell.filter { !Self.proxyKeys.contains($0.key) }
-        }
-        // 当前进程的值优先，例如在终端里临时设置的代理
+        let shell = await shellEnvironment()
+        // 当前进程的值优先，例如在终端里临时设置的变量
         var result = shell.merging(base) { _, current in current }
-            .filter { Self.allowedKeys.contains($0.key) && !$0.value.isEmpty }
+            .filter { Self.allowedKeys.contains($0.key) && !Self.proxyKeys.contains($0.key) && !$0.value.isEmpty }
+            .merging(await proxies()) { _, proxy in proxy }
 
         var paths = [executable.deletingLastPathComponent().path]
         for source in [shell["PATH"], base["PATH"]] {
@@ -80,6 +77,21 @@ public actor CommandEnvironment {
         result["HOME"] = result["HOME"] ?? home.path
         result["LANG"] = result["LANG"] ?? "en_US.UTF-8"
         return result
+    }
+
+    /// 读取一个白名单内的变量，当前进程优先，其次是登录 shell。
+    public func value(_ key: String) async -> String? {
+        guard Self.allowedKeys.contains(key) else { return nil }
+        if let current = base[key] { return current }
+        return await shellEnvironment()[key].flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// 代理变量。大小写都有效，必须整组取自同一来源，否则会出现两套代理混用。
+    /// 当前进程有设置时优先使用，例如在终端里临时设置的代理。
+    public func proxies() async -> [String: String] {
+        let current = base.filter { Self.proxyKeys.contains($0.key) }
+        if !current.isEmpty { return current }
+        return await shellEnvironment().filter { Self.proxyKeys.contains($0.key) && !$0.value.isEmpty }
     }
 
     private var fixedDirectories: [URL] {

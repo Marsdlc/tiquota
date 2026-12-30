@@ -5,8 +5,12 @@ let package = Package(
     name: "Tiquota",
     platforms: [.macOS(.v14)],
     targets: [
-        // 数据模型、子进程、调度；不依赖任何一家工具，也不依赖 UI
-        .target(name: "TiquotaCore"),
+        // zstd 解码器，只包含解压
+        .target(name: "CZstd", exclude: ["LICENSE", "zstddeclib.inc"]),
+        // 数据模型、子进程、调度、存储、价格；不依赖任何一家工具，也不依赖 UI
+        .target(
+            name: "TiquotaCore", dependencies: ["CZstd"],
+            resources: [.copy("Resources/pricing-fallback.json")]),
         // 各家工具的接入实现
         .target(name: "TiquotaProviders", dependencies: ["TiquotaCore"]),
         // 命令行工具，用于在没有界面时查看和验证数据

@@ -1,0 +1,296 @@
+import Foundation
+
+/// 日志文件的读取记录，用来判断哪些内容是新的。
+public struct LogFileRecord: Sendable, Equatable {
+    public let path: String
+    public let provider: ProviderID
+    public let inode: UInt64
+    public let size: Int64
+    public let modifiedAt: Double
+    public let parserVersion: Int
+    public let cursor: LogCursor
+}
+
+/// 带成本的事件。`usd` 为 nil 表示未定价。
+public struct PricedEvent: Sendable {
+    public let event: UsageEvent
+    public let usd: Double?
+    public let priceRevision: String?
+}
+
+public enum UsageGrouping: String, Sendable, CaseIterable {
+    case day, provider, model, project, session
+
+    fileprivate var expression: String {
+        switch self {
+        // 时间按 UTC 保存，按本地时区的自然日统计
+        case .day: "date(ended_at, 'unixepoch', 'localtime')"
+        case .provider: "provider"
+        case .model: "model"
+        case .project: "coalesce(project, '')"
+        case .session: "session_id"
+        }
+    }
+}
+
+public struct UsageSummary: Sendable, Equatable {
+    /// 分组的值，例如日期、模型名、项目路径
+    public let key: String
+    /// 分组内只有一家工具时才有值
+    public let provider: ProviderID?
+    public let requests: Int
+    public let tokens: TokenCounts
+    /// 已定价部分的 API 等价成本
+    public let usd: Double
+    /// 未定价的请求数。大于 0 时，`usd` 只是一部分。
+    public let unpricedRequests: Int
+    public let lastUsedAt: Date
+
+    /// 把多行合并成一行合计。没有数据时返回 nil。
+    public static func total(of rows: [UsageSummary], key: String) -> UsageSummary? {
+        guard let first = rows.first else { return nil }
+        return UsageSummary(
+            key: key, provider: rows.allSatisfy { $0.provider == first.provider } ? first.provider : nil,
+            requests: rows.reduce(0) { $0 + $1.requests }, tokens: rows.reduce(TokenCounts()) { $0 + $1.tokens },
+            usd: rows.reduce(0) { $0 + $1.usd }, unpricedRequests: rows.reduce(0) { $0 + $1.unpricedRequests },
+            lastUsedAt: rows.map(\.lastUsedAt).max() ?? first.lastUsedAt)
+    }
+}
+
+/// 用量数据库。
+///
+/// 只保存 token 数、时间、模型、会话 ID 和项目路径，不保存提示词、回复、工具参数和账号信息。
+public actor UsageStore {
+    static let schemaVersion = 1
+
+    private let database: SQLiteDatabase
+
+    public init(url: URL) throws {
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        database = try SQLiteDatabase(path: url.path)
+        try Self.migrate(database)
+    }
+
+    /// 切换日志模式时不受 `busy_timeout` 保护，其他进程正在切换会立即报错，所以自己重试。
+    private static func enableWAL(_ database: SQLiteDatabase) throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while true {
+            do {
+                try database.execute("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+                return
+            } catch let error as SQLiteError where error.isBusy && ContinuousClock.now < deadline {
+                usleep(20_000)
+            }
+        }
+    }
+
+    private static func migrate(_ database: SQLiteDatabase) throws {
+        try enableWAL(database)
+        // 检查和升级在同一个事务里，避免两个进程同时升级
+        try database.transaction {
+            let version = try database.query("PRAGMA user_version") { Int($0.int(0)) }.first ?? 0
+            guard version <= schemaVersion else {
+                throw SQLiteError(code: 0, message: "数据库由更新的版本创建（\(version)），请升级应用")
+            }
+            if version < 1 {
+                try database.execute("""
+                    CREATE TABLE log_file (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        path TEXT NOT NULL UNIQUE,
+                        provider TEXT NOT NULL,
+                        inode INTEGER NOT NULL,
+                        size INTEGER NOT NULL,
+                        modified_at REAL NOT NULL,
+                        parser_version INTEGER NOT NULL,
+                        offset INTEGER NOT NULL,
+                        state BLOB NOT NULL
+                    );
+                    CREATE TABLE usage_event (
+                        provider TEXT NOT NULL,
+                        key TEXT NOT NULL,
+                        file_id INTEGER NOT NULL,
+                        session_id TEXT NOT NULL,
+                        project TEXT,
+                        model TEXT NOT NULL,
+                        started_at REAL,
+                        ended_at REAL NOT NULL,
+                        input INTEGER NOT NULL,
+                        cache_read INTEGER NOT NULL,
+                        cache_write INTEGER NOT NULL,
+                        cache_write_1h INTEGER NOT NULL,
+                        output INTEGER NOT NULL,
+                        reasoning INTEGER NOT NULL,
+                        price_tags TEXT NOT NULL,
+                        cost_usd REAL,
+                        price_rev TEXT,
+                        PRIMARY KEY (provider, key)
+                    ) WITHOUT ROWID;
+                    CREATE INDEX usage_event_time ON usage_event (ended_at);
+                    CREATE INDEX usage_event_file ON usage_event (file_id);
+                    """)
+            }
+            try database.execute("PRAGMA user_version = \(schemaVersion)")
+        }
+    }
+
+    // MARK: - 写入
+
+    public func fileRecords() throws -> [String: LogFileRecord] {
+        let records = try database.query("""
+            SELECT path, provider, inode, size, modified_at, parser_version, offset, state FROM log_file
+            """) { row in
+            LogFileRecord(
+                path: row.text(0), provider: ProviderID(rawValue: row.text(1)),
+                inode: UInt64(bitPattern: row.int(2)), size: row.int(3), modifiedAt: row.double(4),
+                parserVersion: Int(row.int(5)), cursor: LogCursor(offset: row.int(6), state: row.blob(7)))
+        }
+        return Dictionary(uniqueKeysWithValues: records.map { ($0.path, $0) })
+    }
+
+    /// 在同一个事务里写入事件和读取位置，中途崩溃时不会丢失或重复。
+    /// - Parameter replacing: 先删除这个文件之前产生的事件，用于解析规则变化后的重新解析
+    public func commit(_ record: LogFileRecord, events: [PricedEvent], replacing: Bool) throws {
+        try database.transaction {
+            let id = try database.query("""
+                INSERT INTO log_file (path, provider, inode, size, modified_at, parser_version, offset, state)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (path) DO UPDATE SET
+                    provider = excluded.provider, inode = excluded.inode, size = excluded.size,
+                    modified_at = excluded.modified_at, parser_version = excluded.parser_version,
+                    offset = excluded.offset, state = excluded.state
+                RETURNING id
+                """, [
+                    .text(record.path), .text(record.provider.rawValue), .integer(Int64(bitPattern: record.inode)),
+                    .integer(record.size), .real(record.modifiedAt), .integer(Int64(record.parserVersion)),
+                    .integer(record.cursor.offset), .blob(record.cursor.state),
+                ]) { $0.int(0) }[0]
+            if replacing { try database.run("DELETE FROM usage_event WHERE file_id = ?", [.integer(id)]) }
+            for event in events { try insert(event, fileID: id) }
+        }
+    }
+
+    /// 键相同时的处理：
+    /// - 同一会话：是同一条响应的后续内容，取更完整的一份，时间范围取并集；
+    /// - 不同会话：是分叉时复制的历史，归最早的会话，结果与读取顺序无关。
+    ///
+    /// token 没有变化时保留原来的成本，官方调价不影响历史数据。
+    private static let insertSQL = """
+        INSERT INTO usage_event (
+            provider, key, file_id, session_id, project, model, started_at, ended_at,
+            input, cache_read, cache_write, cache_write_1h, output, reasoning, price_tags, cost_usd, price_rev
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (provider, key) DO UPDATE SET
+            file_id = excluded.file_id,
+            session_id = excluded.session_id,
+            project = excluded.project,
+            started_at = CASE WHEN session_id = excluded.session_id
+                THEN min(coalesce(started_at, excluded.started_at), coalesce(excluded.started_at, started_at))
+                ELSE excluded.started_at END,
+            ended_at = CASE WHEN session_id = excluded.session_id
+                THEN max(ended_at, excluded.ended_at) ELSE excluded.ended_at END,
+            cost_usd = CASE WHEN cost_usd IS NOT NULL AND \(unchanged) THEN cost_usd ELSE excluded.cost_usd END,
+            price_rev = CASE WHEN cost_usd IS NOT NULL AND \(unchanged) THEN price_rev ELSE excluded.price_rev END,
+            model = excluded.model, price_tags = excluded.price_tags,
+            input = excluded.input, cache_read = excluded.cache_read,
+            cache_write = excluded.cache_write, cache_write_1h = excluded.cache_write_1h,
+            output = excluded.output, reasoning = excluded.reasoning
+        WHERE (session_id = excluded.session_id AND excluded.output >= output)
+           OR (session_id <> excluded.session_id
+               AND (excluded.ended_at, excluded.session_id) < (ended_at, session_id))
+        """
+
+    private static let unchanged = """
+        (model, price_tags, input, cache_read, cache_write, cache_write_1h, output) = \
+        (excluded.model, excluded.price_tags, excluded.input, excluded.cache_read, \
+        excluded.cache_write, excluded.cache_write_1h, excluded.output)
+        """
+
+    private func insert(_ priced: PricedEvent, fileID: Int64) throws {
+        let event = priced.event, tokens = event.tokens
+        try database.run(Self.insertSQL, [
+            .text(event.provider.rawValue), .text(event.key), .integer(fileID),
+            .text(event.sessionID), .optional(event.projectPath), .text(event.model),
+            .optional(event.startedAt?.timeIntervalSince1970), .real(event.endedAt.timeIntervalSince1970),
+            .integer(Int64(tokens.input)), .integer(Int64(tokens.cacheRead)),
+            .integer(Int64(tokens.cacheWrite)), .integer(Int64(tokens.cacheWrite1h)),
+            .integer(Int64(tokens.output)), .integer(Int64(tokens.reasoning)),
+            .text(event.priceTags.joined(separator: ",")), .optional(priced.usd), .optional(priced.priceRevision),
+        ])
+    }
+
+    /// 源日志已删除时，只删除读取记录，保留统计数据。
+    public func forgetFiles(_ paths: [String]) throws {
+        try database.transaction {
+            for path in paths { try database.run("DELETE FROM log_file WHERE path = ?", [.text(path)]) }
+        }
+    }
+
+    /// 为未定价的事件补算成本，返回补上的数量。已有成本的不变。
+    public func priceMissing(
+        using price: @Sendable (ProviderID, String, TokenCounts, [String]) -> (usd: Double, revision: String)?
+    ) throws -> Int {
+        try database.transaction {
+            let missing = try database.query("""
+                SELECT provider, key, model, input, cache_read, cache_write, cache_write_1h, output, reasoning, price_tags
+                FROM usage_event WHERE cost_usd IS NULL
+                """) { row in
+                (provider: row.text(0), key: row.text(1), model: row.text(2), tokens: Self.tokens(row, from: 3),
+                 tags: row.text(9).split(separator: ",").map(String.init))
+            }
+            var count = 0
+            for item in missing {
+                guard let cost = price(ProviderID(rawValue: item.provider), item.model, item.tokens, item.tags)
+                else { continue }
+                count += try database.run(
+                    "UPDATE usage_event SET cost_usd = ?, price_rev = ? WHERE provider = ? AND key = ?",
+                    [.real(cost.usd), .text(cost.revision), .text(item.provider), .text(item.key)])
+            }
+            return count
+        }
+    }
+
+    // MARK: - 查询
+
+    /// 按维度汇总。时间范围为 `[from, to)`。
+    public func summarize(
+        by grouping: UsageGrouping, from: Date? = nil, to: Date? = nil,
+        providers: [ProviderID] = [], session: String? = nil
+    ) throws -> [UsageSummary] {
+        var conditions: [String] = []
+        var values: [SQLiteValue] = []
+        if let session { conditions.append("session_id = ?"); values.append(.text(session)) }
+        if let from { conditions.append("ended_at >= ?"); values.append(.real(from.timeIntervalSince1970)) }
+        if let to { conditions.append("ended_at < ?"); values.append(.real(to.timeIntervalSince1970)) }
+        if !providers.isEmpty {
+            conditions.append("provider IN (\(providers.map { _ in "?" }.joined(separator: ", ")))")
+            values += providers.map { .text($0.rawValue) }
+        }
+        let filter = conditions.isEmpty ? "" : "WHERE " + conditions.joined(separator: " AND ")
+        // 不同工具的模型名和会话 ID 互不相关，不能合并
+        let separate = [.model, .session].contains(grouping) ? ", provider" : ""
+        return try database.query("""
+            SELECT \(grouping.expression) AS grouping_key,
+                CASE WHEN min(provider) = max(provider) THEN min(provider) END,
+                count(*), total(cost_usd), sum(cost_usd IS NULL), max(ended_at),
+                sum(input), sum(cache_read), sum(cache_write), sum(cache_write_1h), sum(output), sum(reasoning)
+            FROM usage_event \(filter)
+            GROUP BY grouping_key\(separate)
+            ORDER BY \(grouping == .day ? "grouping_key" : "total(cost_usd) DESC, grouping_key")
+            """, values) { row in
+            UsageSummary(
+                key: row.text(0), provider: row.optionalText(1).map(ProviderID.init(rawValue:)),
+                requests: Int(row.int(2)), tokens: Self.tokens(row, from: 6),
+                usd: row.double(3), unpricedRequests: Int(row.int(4)),
+                lastUsedAt: Date(timeIntervalSince1970: row.double(5)))
+        }
+    }
+
+    private static func tokens(_ row: SQLiteDatabase.Row, from index: Int32) -> TokenCounts {
+        TokenCounts(
+            input: Int(row.int(index)), cacheRead: Int(row.int(index + 1)),
+            cacheWrite: Int(row.int(index + 2)), cacheWrite1h: Int(row.int(index + 3)),
+            output: Int(row.int(index + 4)), reasoning: Int(row.int(index + 5)))
+    }
+}

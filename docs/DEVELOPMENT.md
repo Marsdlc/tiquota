@@ -1,6 +1,6 @@
 # Tiquota 开发文档
 
-> 状态：阶段 1 的数据层已完成，界面待设计。最后更新：2026-12-30
+> 状态：阶段 1、2 的数据层已完成，界面待设计。最后更新：2026-12-30
 >
 > 文中标有「实测」的结论来自本机环境：macOS 27.3.1、Claude Code 2.1.358、codex-cli 0.180.0、agy 1.6.6。标有「待验证」的内容还没有数据支撑，实现前必须先确认。
 
@@ -110,11 +110,10 @@ Sources/
   Tiquota/               应用入口、菜单栏、面板、窗口、设置
 Tests/
   TiquotaCoreTests/  TiquotaProvidersTests/
-  Fixtures/              人工构造的脱敏样本
 Resources/
-  Info.plist  pricing-fallback.json  THIRD_PARTY_NOTICES.md
+  Info.plist  THIRD_PARTY_NOTICES.md
 scripts/
-  build.sh  test.sh  bundle.sh  reconcile.sh
+  build.sh  test.sh  bundle.sh  reconcile.sh  update-pricing.sh
 docs/
 ```
 
@@ -129,7 +128,7 @@ public struct ProviderDescriptor: Sendable {
     public let id: ProviderID            // "claude" / "codex" / "antigravity"
     public let displayName: String
     public let quota: (any QuotaSource)?
-    public let logs: (any SessionLogSource)?   // 阶段 2 加入
+    public let logs: (any SessionLogSource)?
 }
 
 public protocol QuotaSource: Sendable {
@@ -138,6 +137,11 @@ public protocol QuotaSource: Sendable {
 }
 
 public protocol SessionLogSource: Sendable {
+    var provider: ProviderID { get }
+    /// 解析规则变化时加 1，已有文件会自动重新解析。
+    var parserVersion: Int { get }
+    /// 价格表中的供应商，只在这些供应商里查价。
+    var priceVendors: [String] { get }
     /// 需要监听的目录，不存在的目录由调用方忽略。
     var roots: [URL] { get }
     func canParse(_ file: URL) -> Bool
@@ -181,13 +185,13 @@ public struct UsageEvent: Sendable {     // 一次模型响应
     public let endedAt: Date
     public let startedAt: Date?          // nil 时不参与速率计算
     public let tokens: TokenCounts
-    public let speedTier: String?        // 影响单价的服务等级
+    public let priceTags: [String]       // 影响单价的标记，例如 "priority"、"fast"、"us"
 }
 
 public struct TokenCounts: Sendable {    // 各项互不重叠
     public var input: Int                // 不含缓存
     public var cacheRead: Int
-    public var cacheWrite5m: Int
+    public var cacheWrite: Int           // 默认时长；Claude 为 5 分钟
     public var cacheWrite1h: Int
     public var output: Int               // 含推理 token
     public var reasoning: Int            // output 的子集，只用于展示
@@ -293,22 +297,30 @@ Claude 和 Antigravity 的查询本身都不消耗 token（实测，返回的用
 #### Claude
 
 - 位置：`~/.claude/projects/**/*.jsonl`，包含 `subagents` 子目录；设置了 `CLAUDE_CONFIG_DIR` 时使用该目录。
+- 会话的项目取开始时的目录，中途切换目录不影响归属。
 - 用量来自 `type == "assistant"` 的 `message.usage`，忽略模型为 `<synthetic>` 的记录。
 - **必须去重**。一条响应会按内容块写成多行，每行都带完整用量。去重键为 `message.id + requestId`，重复时更新而不是累加。不去重时输出 token 会多算约 2.6 倍（实测）。
 - 缓存写入分为 `ephemeral_5m_input_tokens` 和 `ephemeral_1h_input_tokens`，两者单价不同，分开保存。
+- `usage.speed` 为 `fast`、`usage.inference_geo` 为 `us` 时单价不同，记为价格标记。
 - `cost-state` 记录带有官方计算的成本，只用于对账，不计入统计。
+- **日志不包含后台请求**。Claude Code 的一部分内部请求（多为重读已缓存的上下文）不写响应记录，只计入官方成本。本机 139 个会话中，日志覆盖官方成本的 92.1%（实测），所以统计出的 Claude 成本会偏低约 8%。这是数据源的限制，不是计算误差。联网搜索按次收费，也不在日志里。
 
 #### Codex
 
 - 位置：`~/.codex/sessions/**` 和 `~/.codex/archived_sessions/*`；设置了 `CODEX_HOME` 时使用该目录。
 - 格式有 `.jsonl` 和 `.jsonl.zst`。本机 868 个文件中有 851 个是压缩格式（实测）。压缩文件整体流式解压，不做断点续读。
 - 新格式：读取 `token_usage_record`，去重键为 `response_id`。
-- 旧格式：文件中没有 `token_usage_record` 时，用 `token_count` 的 `total_token_usage` 相邻差值，去重键为会话 ID 加累计值。
-- 同一文件只使用一种格式，避免重复计算。本机两种格式分别有 627 个和 169 个文件，另有 72 个文件没有用量（实测）。
+- 旧格式：用 `token_count` 的 `total_token_usage` 相邻差值，累计值不变时忽略。
+- **两种格式要逐条区分，不能按文件区分**（实测）。新版本在每条 `token_usage_record` 之后都会再写一条 `token_count`，17755 条全部一一对应，跳过即可；但旧会话用新版本继续时，同一文件前半段只有旧格式，本机有 16 个这样的文件。
+- 文件里第一条累计值可能包含之前的历史（27 个文件，实测），此时使用 `last_token_usage`，不能直接当成增量。
+- 旧格式没有响应 ID，去重键由“分叉前的会话 ID + 累计值”组成，分叉时复制的历史不会重复统计。
+- `raw_response_completed` 是自动审查等旁路请求。本机 20 条中有 19 条没有在别处记录（实测），所以计入统计，按响应 ID 去重。
 - `token_usage_record` 可能没有 `model` 字段，此时取最近一条 `turn_context` 的模型。
+- 服务等级取自 `thread_settings_applied` 的 `service_tier`。`priority` 的单价是标准价的 2 倍，不处理会低估成本。
 - `input_tokens` 包含 `cached_input_tokens`，要减去后再存；`output_tokens` 已包含推理 token。
+- `cache_write_input_tokens` 按包含在 `input_tokens` 内处理。本机 17768 条记录都满足 `total = input + output`，但该字段全部为 0，没有实际数据可以验证。
+- 自动审查使用的模型名 `codex-auto-review` 没有公开价格，显示“未定价”。
 - 会话归档后文件会移动并压缩，靠会话 ID 和响应 ID 去重，不依赖路径。
-- 待验证：`cache_write_input_tokens` 是否包含在 `input_tokens` 中；`raw_response_completed` 中的自动审查用量是否已在其他会话文件中记录。
 
 #### Antigravity
 
@@ -333,14 +345,16 @@ Claude 和 Antigravity 的查询本身都不消耗 token（实测，返回的用
 
 | 表 | 主要字段 | 用途 |
 |---|---|---|
-| `usage_event` | `provider, key`（联合主键）、会话、项目、模型、起止时间、各类 token、`cost_usd`、`price_rev` | 每次响应一行 |
-| `session` | `provider, session_id`（联合主键）、项目、起止时间 | 会话列表 |
+| `usage_event` | `provider, key`（联合主键）、来源文件、会话、项目、模型、起止时间、各类 token、`price_tags`、`cost_usd`、`price_rev` | 每次响应一行 |
 | `log_file` | 路径、inode、大小、修改时间、字节位置、解析器版本和状态 | 增量读取 |
-| `quota_sample` | 工具、窗口、已用百分比、重置时间、采集时间 | 额度历史 |
-| `price_override` | 模型、各项单价 | 手动改价 |
+| `quota_sample` | 工具、窗口、已用百分比、重置时间、采集时间 | 额度历史，与界面一起做 |
+| `price_override` | 模型、各项单价 | 手动改价，阶段 4 做 |
 
+- 会话列表由 `usage_event` 汇总得出，不单独建表。
+- 键相同时：同一会话取更完整的一份；不同会话说明是分叉复制的历史，归最早的会话。结果与读取顺序无关。
 - 时间按 UTC 保存，按本地时区的自然日统计。
-- 解析规则变化时提高解析器版本号，自动重新解析对应文件。
+- 解析规则变化时提高解析器版本号，自动重新解析对应文件，并替换这些文件之前产生的记录。
+- 应用和命令行可以同时使用数据库。切换 WAL 模式不受 `busy_timeout` 保护，要自己重试（实测）。
 - 源日志被清理后，已经入库的统计仍然保留。
 - 额度历史只在数值变化时写入，保留 90 天。
 
@@ -367,7 +381,7 @@ Claude 和 Antigravity 的查询本身都不消耗 token（实测，返回的用
 3. [models.dev](https://models.dev/api.json)
 4. 随应用打包的备用价格
 
-以 LiteLLM 为主的原因：用 108 个 Claude 会话和日志里的官方成本对账，LiteLLM 误差为 0.0%；models.dev 没有 1 小时缓存写入价，中位数低估 15%（实测）。对账排除了包含 Haiku 的会话，Haiku 按上下文长度分档，需要在实现后补测。
+以 LiteLLM 为主的原因：用 Claude 日志里的官方数据检查了 140 组“会话 + 模型”，LiteLLM 的误差为 0.0000%；models.dev 没有 1 小时缓存写入价和服务等级价，中位数低估 15%（实测）。models.dev 只用来补充 LiteLLM 没有的模型，其中 Anthropic 的 1 小时缓存写入按输入价的 2 倍计算。
 
 ### 8.2 规则
 
@@ -375,9 +389,12 @@ Claude 和 Antigravity 的查询本身都不消耗 token（实测，返回的用
 - 新数据要通过校验才能替换旧数据：能解析、包含三家的模型、价格不为负。
 - LiteLLM 的单位是美元/token，models.dev 是美元/百万 token，导入时统一换算成后者。
 - 按工具限定供应商查找，不做模糊匹配，避免把转售渠道的价格当成官方价。
+- 下载时使用登录 shell 里的代理设置，请求中不带应用名称。
+- 长上下文分档按整单计价：上下文（含缓存）超过阈值时，整个请求都按高档计价。已用 Haiku 的 10 万 token 分档验证，与官方成本完全一致（实测）。
 - 按单次请求判断长上下文分档和服务等级，不能对汇总后的 token 套用分档价。
 - 成本在入库时算好，并记录价格版本。之后官方调价不影响历史成本；手动改价会重算该模型的全部记录。
-- 未知模型显示“未定价”，并单独列出，不按 0 计算。有价格后自动补算。
+- 首次扫描时，历史记录按当时最新的价格计算，不还原更早的价格。
+- 未知模型和无法识别的服务等级显示“未定价”，并单独列出，不按 0 计算。有价格后自动补算。
 
 界面统一使用“API 等价成本”这个名称，并说明它不是订阅的实际扣费。
 
@@ -466,6 +483,9 @@ tok/min = 全部 token ÷ 响应耗时（秒）× 60
 | `scripts/test.sh` | 运行全部测试 |
 | `tiquotactl quota [工具…] [--json]` | 查询一次额度，程序在 `.build/debug/` 下 |
 | `tiquotactl watch [工具…] [--every 分钟]` | 按频率持续查询 |
+| `tiquotactl usage [工具…] [--by 维度] [--days 天数]` | 读取日志并统计用量和成本 |
+| `tiquotactl prices [模型…]` | 查看价格，`--update` 立即更新 |
+| `scripts/update-pricing.sh` | 更新随应用打包的备用价格 |
 | `scripts/bundle.sh` | 生成 `Tiquota.app` 并做 ad-hoc 签名 |
 | `scripts/reconcile.sh` | 用本机真实日志对账，只输出汇总数字 |
 
@@ -489,13 +509,14 @@ tok/min = 全部 token ÷ 响应耗时（秒）× 60
 
 | 项目 | 标准 |
 |---|---|
-| Claude 成本 | 与日志中 `cost-state` 的误差小于 1% |
+| Claude 价格 | 官方 token 数按我们的价格计算，与 `cost-state` 的误差小于 1%。已达到：0.0000% |
+| Claude 去重 | 没有会话的日志成本高于官方成本。已达到：0 个 |
 | 重复扫描 | 统计结果完全一致 |
-| 首次扫描 | 本机现有数据 10 秒内完成，期间界面不卡顿 |
+| 首次扫描 | 本机现有数据 10 秒内完成，期间界面不卡顿。已达到：1026 个文件 2.4 秒，内存约 100 MB |
 | 速率延迟 | 日志写入后 1 秒内更新 |
 | 空闲占用 | CPU 平均低于 1%，内存低于 150 MB |
 
-后三项是目标值，在对应阶段测量后写回本文档。
+其余为目标值，在对应阶段测量后写回本文档。
 
 ## 12. 开发阶段
 
@@ -521,13 +542,19 @@ tok/min = 全部 token ÷ 响应耗时（秒）× 60
 
 ### 阶段 2：日志与成本
 
-- [ ] SQLite 存储和升级机制
-- [ ] 增量读取和 FSEvents 监听
-- [ ] Claude、Codex 解析器和 zstd
-- [ ] 价格表和成本计算
-- [ ] 对账脚本，面板显示今日成本
+数据层：
 
-**完成标准**：Claude 对账误差小于 1%；重复扫描结果一致；7.2 中 Codex 的待验证项有结论。
+- [x] SQLite 存储和升级机制
+- [x] 增量读取和 FSEvents 监听
+- [x] Claude、Codex 解析器和 zstd
+- [x] 价格表和成本计算
+- [x] 对账脚本，命令行显示今日成本
+
+界面（待设计）：
+
+- [ ] 面板显示今日成本
+
+**完成标准**：11.3 中 Claude 价格和去重两项达标；重复扫描结果一致；7.2 中 Codex 的待验证项有结论。
 
 ### 阶段 3：实时速率
 

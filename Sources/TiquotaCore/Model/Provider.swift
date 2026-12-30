@@ -14,10 +14,15 @@ public struct ProviderDescriptor: Sendable, Identifiable {
     public let id: ProviderID
     public let displayName: String
     public let quota: (any QuotaSource)?
+    public let logs: (any SessionLogSource)?
 
-    public init(id: ProviderID, displayName: String, quota: (any QuotaSource)? = nil) {
+    public init(
+        id: ProviderID, displayName: String,
+        quota: (any QuotaSource)? = nil, logs: (any SessionLogSource)? = nil
+    ) {
         self.id = id
         self.displayName = displayName
         self.quota = quota
+        self.logs = logs
     }
 }
