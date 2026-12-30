@@ -68,10 +68,10 @@ enum ReconcileCommand {
                 guard file.pathExtension == "jsonl" else { continue }
                 var latest: CostState?
                 _ = try LogReader.forEachLine(in: file, from: 0) { line in
-                    if line.contains("\"type\":\"cost-state\"", limit: 200) {
-                        latest = try? JSONDecoder().decode(CostState.self, from: Data(line))
-                    } else if line.contains("\"type\":\"assistant\"") {
-                        latest = nil
+                    switch LogLineHeader(line)?.type {
+                    case "cost-state": latest = try? JSONDecoder().decode(CostState.self, from: Data(line))
+                    case "assistant": latest = nil
+                    default: break
                     }
                 }
                 if let latest { result[latest.sessionId] = latest }

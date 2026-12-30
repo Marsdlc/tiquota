@@ -9,6 +9,8 @@ public struct LogFileRecord: Sendable, Equatable {
     public let modifiedAt: Double
     public let parserVersion: Int
     public let cursor: LogCursor
+    /// 读取位置之前一小段内容的摘要，用来发现文件被原地重写。只保存摘要，不保存内容。
+    public let fingerprint: Data
 }
 
 /// 带成本的事件。`usd` 为 nil 表示未定价。
@@ -61,7 +63,7 @@ public struct UsageSummary: Sendable, Equatable {
 ///
 /// 只保存 token 数、时间、模型、会话 ID 和项目路径，不保存提示词、回复、工具参数和账号信息。
 public actor UsageStore {
-    static let schemaVersion = 1
+    static let schemaVersion = 2
 
     private let database: SQLiteDatabase
 
@@ -131,6 +133,10 @@ public actor UsageStore {
                     CREATE INDEX usage_event_file ON usage_event (file_id);
                     """)
             }
+            if version < 2 {
+                // 默认值为空，与任何内容都不匹配，已有文件会重新解析一次
+                try database.execute("ALTER TABLE log_file ADD COLUMN fingerprint BLOB NOT NULL DEFAULT x''")
+            }
             try database.execute("PRAGMA user_version = \(schemaVersion)")
         }
     }
@@ -139,77 +145,88 @@ public actor UsageStore {
 
     public func fileRecords() throws -> [String: LogFileRecord] {
         let records = try database.query("""
-            SELECT path, provider, inode, size, modified_at, parser_version, offset, state FROM log_file
+            SELECT path, provider, inode, size, modified_at, parser_version, offset, state, fingerprint FROM log_file
             """) { row in
             LogFileRecord(
                 path: row.text(0), provider: ProviderID(rawValue: row.text(1)),
                 inode: UInt64(bitPattern: row.int(2)), size: row.int(3), modifiedAt: row.double(4),
-                parserVersion: Int(row.int(5)), cursor: LogCursor(offset: row.int(6), state: row.blob(7)))
+                parserVersion: Int(row.int(5)), cursor: LogCursor(offset: row.int(6), state: row.blob(7)),
+                fingerprint: row.blob(8))
         }
         return Dictionary(uniqueKeysWithValues: records.map { ($0.path, $0) })
     }
 
     /// 在同一个事务里写入事件和读取位置，中途崩溃时不会丢失或重复。
-    /// - Parameter replacing: 先删除这个文件之前产生的事件，用于解析规则变化后的重新解析
+    /// - Parameter replacing: 用新事件替换这个文件之前产生的全部事件，用于解析规则变化后的重新解析
     public func commit(_ record: LogFileRecord, events: [PricedEvent], replacing: Bool) throws {
         try database.transaction {
             let id = try database.query("""
-                INSERT INTO log_file (path, provider, inode, size, modified_at, parser_version, offset, state)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO log_file (
+                    path, provider, inode, size, modified_at, parser_version, offset, state, fingerprint
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (path) DO UPDATE SET
                     provider = excluded.provider, inode = excluded.inode, size = excluded.size,
                     modified_at = excluded.modified_at, parser_version = excluded.parser_version,
-                    offset = excluded.offset, state = excluded.state
+                    offset = excluded.offset, state = excluded.state, fingerprint = excluded.fingerprint
                 RETURNING id
                 """, [
                     .text(record.path), .text(record.provider.rawValue), .integer(Int64(bitPattern: record.inode)),
                     .integer(record.size), .real(record.modifiedAt), .integer(Int64(record.parserVersion)),
                     .integer(record.cursor.offset), .blob(record.cursor.state),
+                    .blob(record.fingerprint),
                 ]) { $0.int(0) }[0]
-            if replacing { try database.run("DELETE FROM usage_event WHERE file_id = ?", [.integer(id)]) }
-            for event in events { try insert(event, fileID: id) }
+            let old = replacing
+                ? try database.query("SELECT key FROM usage_event WHERE file_id = ?", [.integer(id)]) { $0.text(0) } : []
+            for event in events { try insert(event, fileID: id, replacing: replacing) }
+            // 先合并再删除不再产生的记录，没有变化的事件才能保留原来的成本
+            for key in Set(old).subtracting(events.map(\.event.key)) {
+                try database.run(
+                    "DELETE FROM usage_event WHERE provider = ? AND key = ?", [.text(record.provider.rawValue), .text(key)])
+            }
         }
     }
 
     /// 键相同时的处理：
-    /// - 同一会话：是同一条响应的后续内容，取更完整的一份，时间范围取并集；
+    /// - 同一会话：是同一条响应的后续内容，时间范围取并集，token 取更完整的一份；
     /// - 不同会话：是分叉时复制的历史，归最早的会话，结果与读取顺序无关。
     ///
     /// token 没有变化时保留原来的成本，官方调价不影响历史数据。
-    private static let insertSQL = """
-        INSERT INTO usage_event (
-            provider, key, file_id, session_id, project, model, started_at, ended_at,
-            input, cache_read, cache_write, cache_write_1h, output, reasoning, price_tags, cost_usd, price_rev
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT (provider, key) DO UPDATE SET
-            file_id = excluded.file_id,
-            session_id = excluded.session_id,
-            project = excluded.project,
-            started_at = CASE WHEN session_id = excluded.session_id
-                THEN min(coalesce(started_at, excluded.started_at), coalesce(excluded.started_at, started_at))
-                ELSE excluded.started_at END,
-            ended_at = CASE WHEN session_id = excluded.session_id
-                THEN max(ended_at, excluded.ended_at) ELSE excluded.ended_at END,
-            cost_usd = CASE WHEN cost_usd IS NOT NULL AND \(unchanged) THEN cost_usd ELSE excluded.cost_usd END,
-            price_rev = CASE WHEN cost_usd IS NOT NULL AND \(unchanged) THEN price_rev ELSE excluded.price_rev END,
-            model = excluded.model, price_tags = excluded.price_tags,
-            input = excluded.input, cache_read = excluded.cache_read,
-            cache_write = excluded.cache_write, cache_write_1h = excluded.cache_write_1h,
-            output = excluded.output, reasoning = excluded.reasoning
-        WHERE (session_id = excluded.session_id AND excluded.output >= output)
-           OR (session_id <> excluded.session_id
-               AND (excluded.ended_at, excluded.session_id) < (ended_at, session_id))
-        """
+    /// - Parameter replacing: 解析规则变化时，以新的结果为准，不比较哪份更完整
+    private static func insertSQL(replacing: Bool) -> String {
+        let sameSession = "session_id = excluded.session_id"
+        let takesNew = replacing ? "1" : "(session_id <> excluded.session_id OR excluded.output >= output)"
+        let content = [
+            "model", "price_tags", "input", "cache_read", "cache_write", "cache_write_1h", "output", "reasoning",
+        ]
+        let unchanged = "(\(content.joined(separator: ", "))) = "
+            + "(\(content.map { "excluded." + $0 }.joined(separator: ", ")))"
+        let keepsCost = "(NOT \(takesNew) OR (cost_usd IS NOT NULL AND \(unchanged)))"
+        return """
+            INSERT INTO usage_event (
+                provider, key, file_id, session_id, project, model, started_at, ended_at,
+                input, cache_read, cache_write, cache_write_1h, output, reasoning, price_tags, cost_usd, price_rev
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (provider, key) DO UPDATE SET
+                file_id = excluded.file_id,
+                session_id = excluded.session_id,
+                project = excluded.project,
+                started_at = CASE WHEN \(sameSession)
+                    THEN min(coalesce(started_at, excluded.started_at), coalesce(excluded.started_at, started_at))
+                    ELSE excluded.started_at END,
+                ended_at = CASE WHEN \(sameSession) THEN max(ended_at, excluded.ended_at) ELSE excluded.ended_at END,
+                cost_usd = CASE WHEN \(keepsCost) THEN cost_usd ELSE excluded.cost_usd END,
+                price_rev = CASE WHEN \(keepsCost) THEN price_rev ELSE excluded.price_rev END,
+                \(content.map { "\($0) = CASE WHEN \(takesNew) THEN excluded.\($0) ELSE \($0) END" }.joined(separator: ", "))
+            WHERE \(sameSession) OR (excluded.ended_at, excluded.session_id) < (ended_at, session_id)
+            """
+    }
 
-    private static let unchanged = """
-        (model, price_tags, input, cache_read, cache_write, cache_write_1h, output) = \
-        (excluded.model, excluded.price_tags, excluded.input, excluded.cache_read, \
-        excluded.cache_write, excluded.cache_write_1h, excluded.output)
-        """
+    private static let mergingSQL = insertSQL(replacing: false)
+    private static let replacingSQL = insertSQL(replacing: true)
 
-    private func insert(_ priced: PricedEvent, fileID: Int64) throws {
+    private func insert(_ priced: PricedEvent, fileID: Int64, replacing: Bool) throws {
         let event = priced.event, tokens = event.tokens
-        try database.run(Self.insertSQL, [
+        try database.run(replacing ? Self.replacingSQL : Self.mergingSQL, [
             .text(event.provider.rawValue), .text(event.key), .integer(fileID),
             .text(event.sessionID), .optional(event.projectPath), .text(event.model),
             .optional(event.startedAt?.timeIntervalSince1970), .real(event.endedAt.timeIntervalSince1970),

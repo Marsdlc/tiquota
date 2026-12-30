@@ -66,7 +66,32 @@ import Testing
         let actual = try #require(LogTimestamp.parse(text))
         #expect(abs(actual.timeIntervalSince(expected)) < 0.0005)
         let line = Data(#"{"timestamp":"\#(text)","type":"x"}"#.utf8)
-        #expect(line.withUnsafeBytes { LogTimestamp.first(in: $0) } == actual)
+        #expect(line.withUnsafeBytes { LogLineHeader($0)?.timestamp } == actual)
+    }
+
+    @Test(arguments: [
+        (#"{"type":"a","timestamp":"t","payload":{"type":"b"}}"#, "a", "b"),
+        (#" { "payload" : { "x" : [ {"type":"错"}, "}" ], "type" : "b" , "y":{"z":1}} , "n":-1.5e3, "type" : "a" } "#, "a", "b"),
+        (#"{"payload":{"type":"b","text":"\"}{\\"},"type":"a"}"#, "a", "b"),
+        (#"{"payload":null,"ok":true,"type":"a"}"#, "a", ""),
+        (#"{"text":"\"type\":\"错\"","type":"a","payload":[{"type":"错"}]}"#, "a", ""),
+        (#"{"type":5,"payload":{"type":{}}}"#, "", ""),
+        (#"{}"#, "", ""),
+    ])
+    func 读取顶层类型(line: String, type: String, payloadType: String) throws {
+        try Data(line.utf8).withUnsafeBytes { bytes in
+            let header = try #require(LogLineHeader(bytes, readsPayload: true))
+            #expect(header.type == type && header.payloadType == payloadType)
+        }
+    }
+
+    @Test func 残缺的内容不会越界() {
+        let line = Array(#"{"a":[1,{"b":"\""}],"payload":{"type":"x","c":{}},"type":"a","timestamp":"2026-12-30T12:00:00Z"}"#.utf8)
+        for length in 0..<line.count {
+            line[..<length].withUnsafeBytes { _ = LogLineHeader($0, readsPayload: true)?.timestamp }
+        }
+        #expect(line.withUnsafeBytes { LogLineHeader($0) } != nil)
+        #expect(Array("不是 JSON".utf8).withUnsafeBytes { LogLineHeader($0) } == nil)
     }
 
     @Test(arguments: ["", "2026-13-01T00:00:00Z", "不是时间"])

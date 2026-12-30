@@ -166,9 +166,8 @@ private final class SubprocessLoop {
             let exited = hasExited()
             waitForIO(milliseconds: exited ? 0 : 50)
             flushInput()
-            try drain(&stdoutFD, into: &stdout)
-            try drain(&stderrFD, into: &stderr)
-            deliverLines()
+            try drain(\.stdoutFD, into: \.stdout)
+            try drain(\.stderrFD, into: \.stderr)
 
             if exited {
                 // 孙进程可能仍占着管道，所以不等 EOF
@@ -214,23 +213,28 @@ private final class SubprocessLoop {
         }
     }
 
-    private func drain(_ fd: inout Int32, into buffer: inout Data) throws(SubprocessError) {
-        guard fd >= 0 else { return }
+    private func drain(
+        _ fd: ReferenceWritableKeyPath<SubprocessLoop, Int32>,
+        into buffer: ReferenceWritableKeyPath<SubprocessLoop, Data>
+    ) throws(SubprocessError) {
+        guard self[keyPath: fd] >= 0 else { return }
         var chunk = [UInt8](repeating: 0, count: 65_536)
         while true {
-            let count = read(fd, &chunk, chunk.count)
+            let count = read(self[keyPath: fd], &chunk, chunk.count)
             if count > 0 {
                 // 对话完成后的输出没有用处，读出来丢弃，避免对方因管道写满而无法退出。
                 // 每轮只读一次，防止对方不停输出时无法离开这个循环
                 if finished { return }
-                buffer.append(contentsOf: chunk[0..<count])
-                if buffer.count > request.outputLimit { throw .outputTooLarge }
+                self[keyPath: buffer].append(contentsOf: chunk[0..<count])
+                // 先处理完整的行再检查上限，结果和多余输出可能在同一次读取里到达
+                deliverLines()
+                if !finished, self[keyPath: buffer].count > request.outputLimit { throw .outputTooLarge }
             } else if count < 0, errno == EINTR {
                 continue
             } else if count < 0, errno == EAGAIN {
                 return
             } else {
-                closeFD(&fd)
+                closeFD(&self[keyPath: fd])
                 return
             }
         }

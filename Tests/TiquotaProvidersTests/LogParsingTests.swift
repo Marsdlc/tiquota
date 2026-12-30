@@ -107,6 +107,18 @@ private func parseLineByLine(_ source: any SessionLogSource, _ lines: [String], 
         }
     }
 
+    @Test(arguments: ["api-request", "user", "assistant"])
+    func 工具参数里的类型字段不影响判断(type: String) throws {
+        let line = assistant("m", 3).replacing(
+            #"{"type":"text","text":"正文 \"type\":\"user\""}"#, with: #"{"type":"tool_use","input":{"type":"\#(type)","timestamp":"x"}}"#)
+        let result = #"{"type" : "user", "toolUseResult":{"type":"assistant"}, "timestamp":"\#(time(2))"}"#
+        try withLog("s.jsonl", [result, line]) { file throws in
+            let batch = try source.parse(file, from: nil)
+            #expect(batch.events.map(\.key) == ["m:q"] && batch.events[0].startedAt == date(2))
+            #expect(batch.skippedLines == 0)
+        }
+    }
+
     @Test func 无法解析的用量会计数() throws {
         let bad = #"{"type":"assistant","timestamp":123,"message":{"usage":{"output_tokens":5}}}"#
         try withLog("s.jsonl", [bad, "不是 JSON", assistant("m", 1)]) { file throws in
@@ -207,6 +219,35 @@ private func parseLineByLine(_ source: any SessionLogSource, _ lines: [String], 
         let child = try parse([meta("b", fork: "a", cwd: "/q"), meta("a"), model("m"), history])
         #expect(parent.map(\.key) == child.map(\.key))
         #expect(child.map(\.sessionID) == ["b"] && child.map(\.projectPath) == ["/q"])
+    }
+
+    @Test func 多级分叉复制的历史使用相同的键() throws {
+        let history = count(1, total: usage(100, 0, 10), last: usage(100, 0, 10))
+        let first = try parse([meta("a"), model("m"), history])
+        let second = try parse([meta("b", fork: "a"), meta("a"), model("m"), history])
+        let third = try parse([meta("c", fork: "b"), meta("b", fork: "a"), meta("a"), model("m"), history])
+        #expect(first.map(\.key) == second.map(\.key) && second.map(\.key) == third.map(\.key))
+        #expect(third.map(\.sessionID) == ["c"])
+    }
+
+    @Test func 计数重置后累计值相同仍是不同请求() throws {
+        let events = try parse([
+            meta(), model("m"),
+            count(1, total: usage(10, 0, 1), last: usage(10, 0, 1)),
+            count(2, total: usage(4, 0, 1), last: usage(4, 0, 1)),
+            count(3, total: usage(10, 0, 1), last: usage(6, 0, 0)),
+        ])
+        #expect(events.map(\.tokens.input) == [10, 4, 6] && Set(events.map(\.key)).count == 3)
+    }
+
+    @Test func 字段顺序和空白不影响判断() throws {
+        let filler = String(repeating: "x", count: 1000)
+        let events = try parse([
+            meta(), model("m"),
+            #"{ "payload" : {"note":"\#(filler)", "response_id":"r1", "usage":\#(usage(5, 0, 1))}, "type" : "token_usage_record", "timestamp" : "\#(time(1))" }"#,
+            line(2, "event_msg", #"{"note":"\#(filler)\\\"","type":"raw_response_completed","response_id":"r2","token_usage":\#(usage(6, 0, 1))}"#),
+        ])
+        #expect(events.map(\.key) == ["r1", "r2"])
     }
 
     @Test func 服务等级和自动审查() throws {

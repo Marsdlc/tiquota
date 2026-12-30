@@ -29,7 +29,7 @@ public struct PriceTable: Sendable, Equatable, Codable {
 
     /// 替换旧数据之前的检查，避免上游出错时把价格清空或写坏。
     public func validate() throws {
-        for vendor in ["anthropic", "openai"] where !models.contains(where: { $0.vendor == vendor }) {
+        for vendor in Self.vendors.sorted() where !models.contains(where: { $0.vendor == vendor }) {
             throw PriceTableError.invalid("缺少 \(vendor) 的模型")
         }
         if let bad = models.first(where: { !$0.isValid }) {

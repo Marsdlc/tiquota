@@ -10,7 +10,7 @@ import TiquotaCore
 /// 旧会话用新版本继续时，同一个文件里前半段只有旧格式，所以不能按文件区分，要逐条判断。
 public struct CodexLogSource: SessionLogSource {
     public let provider = ProviderID.codex
-    public let parserVersion = 1
+    public let parserVersion = 2
     public let priceVendors = ["openai"]
     public let roots: [URL]
 
@@ -56,8 +56,10 @@ public struct CodexLogSource: SessionLogSource {
 
     private struct State: Codable {
         var sessionID: String?
-        /// 分叉前的会话。旧格式没有响应 ID，用它识别复制过来的历史。
+        /// 最初的会话。旧格式没有响应 ID，用它识别分叉时复制过来的历史。
         var rootID: String?
+        /// 累计值被重置的次数，区分重置前后相同的累计值
+        var resets = 0
         var project: String?
         var model: String?
         var tier: String?
@@ -128,54 +130,66 @@ public struct CodexLogSource: SessionLogSource {
         }
 
         offset = try LogReader.forEachLine(in: file, from: offset) { line in
-            // 类型都在行首附近，只检查开头，不会扫描很长的正文
-            func isType(_ type: StaticString) -> Bool { line.contains(type, limit: 300) }
-
-            if isType("\"type\":\"token_usage_record\"") {
-                guard let record = decode(UsageRecord.self, line), let at = LogTimestamp.first(in: line) else { return }
+            guard let header = LogLineHeader(line, readsPayload: true) else {
+                if line.contains("token_usage") { skipped += 1 }
+                return
+            }
+            switch header.type {
+            case "token_usage_record":
+                guard let record = decode(UsageRecord.self, line), let at = header.timestamp else { return }
                 append(
                     key: record.response_id, model: record.model, usage: record.usage, at: at,
                     startedAt: state.requestAt, tags: Self.tags(state.tier))
                 state.requestAt = nil
                 state.awaitsCount = true
-            } else if isType("\"type\":\"token_count\"") {
-                guard let count = decode(TokenCount.self, line), let info = count.info,
-                      let at = LogTimestamp.first(in: line) else { return }
-                let total = info.total_token_usage, previous = state.previousTotal
-                state.previousTotal = total
-                if state.awaitsCount {
-                    state.awaitsCount = false
-                    return
-                }
-                guard total != previous else { return }
-                // 文件的第一条累计值可能包含之前的历史，只取最近一次的用量
-                let usage = previous.flatMap { total.minus($0) } ?? info.last_token_usage ?? total
-                let root = state.rootID ?? state.sessionID ?? Self.sessionID(from: file)
-                let totals = [total.input_tokens, total.cached_input_tokens, total.output_tokens].map { String($0 ?? 0) }
-                append(
-                    key: "count:\(root):" + totals.joined(separator: ":"), model: nil, usage: usage, at: at,
-                    startedAt: state.requestAt, tags: Self.tags(state.tier))
-                state.requestAt = nil
-            } else if isType("\"type\":\"raw_response_completed\"") {
-                // 自动审查等旁路请求，不在上面两种记录里
-                guard let response = decode(RawResponse.self, line), let id = response.response_id,
-                      let usage = response.token_usage, let at = LogTimestamp.first(in: line) else { return }
-                append(key: id, model: response.guardian?.model, usage: usage, at: at, startedAt: nil, tags: [])
-            } else if isType("\"type\":\"turn_context\"") {
+            case "turn_context":
                 guard let context = decode(TurnContext.self, line) else { return }
                 state.model = context.model ?? state.model
                 state.project = state.project ?? context.cwd
-            } else if isType("\"type\":\"thread_settings_applied\"") {
-                state.tier = decode(SettingsApplied.self, line)?.thread_settings.service_tier
-            } else if isType("\"type\":\"session_meta\"") {
-                // 分叉的会话会把原会话的信息也写进来，只有第一条是自己的
-                guard state.sessionID == nil, let meta = decode(SessionMeta.self, line) else { return }
+            case "session_meta":
+                guard let meta = decode(SessionMeta.self, line) else { return }
+                // 分叉的会话会把上级会话的信息依次写进来：第一条是自己的，最后一条指向最初的会话
+                state.rootID = meta.forked_from_id ?? meta.id ?? state.rootID
+                guard state.sessionID == nil else { return }
                 state.sessionID = meta.id
-                state.rootID = meta.forked_from_id ?? meta.id
                 state.project = meta.cwd
-            } else if isType("_output\"") || isType("\"type\":\"task_started\"") || isType("\"type\":\"user_message\"") {
-                // 新一轮请求的起点：任务开始、用户输入或工具返回
-                state.requestAt = LogTimestamp.first(in: line) ?? state.requestAt
+            case "event_msg", "response_item":
+                switch header.payloadType {
+                case "token_count":
+                    guard let count = decode(TokenCount.self, line), let info = count.info,
+                          let at = header.timestamp else { return }
+                    let total = info.total_token_usage, previous = state.previousTotal
+                    let difference = previous.flatMap { total.minus($0) }
+                    if previous != nil, difference == nil { state.resets += 1 }
+                    state.previousTotal = total
+                    if state.awaitsCount {
+                        state.awaitsCount = false
+                        return
+                    }
+                    guard total != previous else { return }
+                    // 文件的第一条累计值可能包含之前的历史，只取最近一次的用量
+                    let root = state.rootID ?? state.sessionID ?? Self.sessionID(from: file)
+                    let parts = [state.resets, total.input_tokens, total.cached_input_tokens, total.output_tokens]
+                    append(
+                        key: "count:\(root):" + parts.map { String($0 ?? 0) }.joined(separator: ":"), model: nil,
+                        usage: difference ?? info.last_token_usage ?? total, at: at,
+                        startedAt: state.requestAt, tags: Self.tags(state.tier))
+                    state.requestAt = nil
+                case "raw_response_completed":
+                    // 自动审查等旁路请求，不在上面两种记录里
+                    guard let response = decode(RawResponse.self, line), let id = response.response_id,
+                          let usage = response.token_usage, let at = header.timestamp else { return }
+                    append(key: id, model: response.guardian?.model, usage: usage, at: at, startedAt: nil, tags: [])
+                case "thread_settings_applied":
+                    state.tier = decode(SettingsApplied.self, line)?.thread_settings.service_tier
+                case "task_started", "user_message":
+                    state.requestAt = header.timestamp ?? state.requestAt
+                case let type where type.hasSuffix("_output"):
+                    // 工具返回后开始新一轮请求
+                    state.requestAt = header.timestamp ?? state.requestAt
+                default: break
+                }
+            default: break
             }
         }
         return ParsedBatch(

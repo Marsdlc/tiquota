@@ -28,7 +28,8 @@ private let modelsDev = Data("""
         "claude-x": {"cost": {"input": 99, "output": 99}},
         "claude-new": {"cost": {"input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75,
             "tiers": [{"input": 6, "output": 30, "tier": {"type": "context", "size": 200000}}]}}}},
-     "openai": {"models": {"gpt-new": {"cost": {"input": 1, "output": 2}}, "free": {}}}}
+     "openai": {"models": {"gpt-new": {"cost": {"input": 1, "output": 2}}, "free": {}}},
+     "google": {"models": {"gemini-new": {"cost": {"input": 1, "output": 2}}}}}
     """.utf8)
 
 @Suite struct PriceTableTests {
@@ -80,6 +81,12 @@ private let modelsDev = Data("""
     @Test func 校验失败的数据() throws {
         #expect(throws: PriceTableError.invalid("缺少 anthropic 的模型")) {
             try PriceTable(source: .liteLLM, fetchedAt: now, models: []).validate()
+        }
+        for vendor in ["anthropic", "openai", "gemini"] {
+            let partial = try table().models.filter { $0.vendor != vendor }
+            #expect(throws: PriceTableError.invalid("缺少 \(vendor) 的模型")) {
+                try PriceTable(source: .liteLLM, fetchedAt: now, models: partial).validate()
+            }
         }
         let bad = String(decoding: liteLLM, as: UTF8.self).replacing("4e-06,", with: "-1,")
         #expect(throws: PriceTableError.self) {
@@ -175,13 +182,26 @@ private func ≈ (a: Double, b: Double) -> Bool { abs(a - b) < 1e-9 }
         }
     }
 
+    private func proxy(_ variables: [String: String], for host: String = "models.dev") -> [AnyHashable: Any]? {
+        ProxySettings.dictionary(from: variables, for: host)
+    }
+
     @Test func 代理设置() {
-        let http = ProxySettings.dictionary(from: ["https_proxy": "http://127.0.0.1:7890", "all_proxy": "socks5://a:1"])
+        let http = proxy(["https_proxy": "http://127.0.0.1:8888", "all_proxy": "socks5://a:1"])
         #expect(http?[kCFNetworkProxiesHTTPSProxy] as? String == "127.0.0.1")
-        #expect(http?[kCFNetworkProxiesHTTPSPort] as? Int == 7890)
-        let socks = ProxySettings.dictionary(from: ["ALL_PROXY": "socks5://127.0.0.1:1080"])
-        #expect(socks?[kCFNetworkProxiesSOCKSPort] as? Int == 1080)
-        #expect(ProxySettings.dictionary(from: ["HTTPS_PROXY": "proxy.local:8080"])?[kCFNetworkProxiesHTTPSPort] as? Int == 8080)
-        #expect(ProxySettings.dictionary(from: [:]) == nil)
+        #expect(http?[kCFNetworkProxiesHTTPSPort] as? Int == 8888)
+        #expect(proxy(["ALL_PROXY": "socks5://127.0.0.1:1080"])?[kCFNetworkProxiesSOCKSPort] as? Int == 1080)
+        #expect(proxy(["HTTPS_PROXY": "proxy.local:8080"])?[kCFNetworkProxiesHTTPSPort] as? Int == 8080)
+        #expect(proxy([:]) == nil)
+    }
+
+    @Test(arguments: [
+        ("localhost,127.0.0.1", false), ("models.dev", true), ("a.com, MODELS.dev:443", true), ("*", true),
+        (".dev", true), ("*.models.dev", true), ("dels.dev", false), ("api.models.dev", false), ("", false),
+    ])
+    func 代理例外(list: String, isDirect: Bool) {
+        for key in ["no_proxy", "NO_PROXY"] {
+            #expect(proxy(["https_proxy": "http://127.0.0.1:1", key: list])?.isEmpty == isDirect)
+        }
     }
 }

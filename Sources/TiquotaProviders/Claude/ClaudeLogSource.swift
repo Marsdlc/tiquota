@@ -4,7 +4,7 @@ import TiquotaCore
 /// 解析 Claude Code 的会话日志。
 public struct ClaudeLogSource: SessionLogSource {
     public let provider = ProviderID.claude
-    public let parserVersion = 1
+    public let parserVersion = 2
     public let priceVendors = ["anthropic"]
     public let roots: [URL]
 
@@ -28,10 +28,8 @@ public struct ClaudeLogSource: SessionLogSource {
         }
     }
 
-    private struct RequestLine: Decodable {
-        let id: String?
-        let timestamp: String
-    }
+    private struct RequestLine: Decodable { let id: String? }
+    private struct UserLine: Decodable { let cwd: String? }
 
     private struct AssistantLine: Decodable {
         struct Message: Decodable {
@@ -55,7 +53,6 @@ public struct ClaudeLogSource: SessionLogSource {
             let speed: String?
             let inference_geo: String?
         }
-        let timestamp: String
         let sessionId: String?
         let requestId: String?
         let requestRef: String?
@@ -71,15 +68,19 @@ public struct ClaudeLogSource: SessionLogSource {
         var skipped = 0
 
         let offset = try LogReader.forEachLine(in: file, from: cursor?.offset ?? 0) { line in
-            if line.contains("\"type\":\"api-request\"") {
+            guard let header = LogLineHeader(line) else {
+                if line.contains("\"output_tokens\"") { skipped += 1 }
+                return
+            }
+            switch header.type {
+            case "api-request":
                 guard let request = try? decoder.decode(RequestLine.self, from: line.data),
-                      let at = LogTimestamp.parse(request.timestamp) else { return }
+                      let at = header.timestamp else { return }
                 state.requests.append(State.Request(id: request.id ?? "", at: at))
                 if state.requests.count > 32 { state.requests.removeFirst() }
-            } else if line.contains("\"type\":\"assistant\"") {
-                // 正文里的同名文字会带转义符，不会误判；其他类型的行解码后没有用量，直接忽略
+            case "assistant":
                 guard let entry = try? decoder.decode(AssistantLine.self, from: line.data),
-                      let endedAt = LogTimestamp.parse(entry.timestamp) else {
+                      let endedAt = header.timestamp else {
                     if line.contains("\"output_tokens\"") { skipped += 1 }
                     return
                 }
@@ -106,12 +107,10 @@ public struct ClaudeLogSource: SessionLogSource {
                     startedAt: startedAt.flatMap { $0 < endedAt ? $0 : nil }, endedAt: endedAt, tokens: tokens,
                     priceTags: (usage.speed == "fast" ? ["fast"] : []) + (usage.inference_geo == "us" ? ["us"] : [])
                 ))
-            } else if line.contains("\"type\":\"user\"") {
-                state.lastInputAt = LogTimestamp.first(in: line) ?? state.lastInputAt
-                if state.project == nil {
-                    struct Location: Decodable { let cwd: String? }
-                    state.project = (try? decoder.decode(Location.self, from: line.data))?.cwd
-                }
+            case "user":
+                state.lastInputAt = header.timestamp ?? state.lastInputAt
+                if state.project == nil { state.project = (try? decoder.decode(UserLine.self, from: line.data))?.cwd }
+            default: break
             }
         }
         let newState = try JSONEncoder().encode(state)

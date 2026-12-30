@@ -109,12 +109,10 @@ private struct LineSplitter {
 }
 
 extension UnsafeRawBufferPointer {
-    /// 是否包含指定的字节。用来在解码 JSON 之前快速排除无关的行。
-    /// - Parameter limit: 只检查开头这么多字节
-    public func contains(_ needle: StaticString, limit: Int = .max) -> Bool {
-        let length = Swift.min(count, limit)
-        guard let baseAddress, length > 0 else { return false }
-        return memmem(baseAddress, length, needle.utf8Start, needle.utf8CodeUnitCount) != nil
+    /// 是否包含指定的字节。只用来快速排除无关的行，不能据此确定类型。
+    public func contains(_ needle: StaticString) -> Bool {
+        guard let baseAddress, count > 0 else { return false }
+        return memmem(baseAddress, count, needle.utf8Start, needle.utf8CodeUnitCount) != nil
     }
 }
 
@@ -124,20 +122,14 @@ extension UnsafeRawBufferPointer {
 public enum LogTimestamp {
     public static func parse(_ text: String) -> Date? {
         var text = text
-        if let date = text.withUTF8({ parseFixed(UnsafeRawBufferPointer($0)) }) { return date }
-        return (try? Date(text, strategy: .iso8601))
-            ?? (try? Date(text, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+        return text.withUTF8 { parse(bytes: UnsafeRawBufferPointer($0)) }
     }
 
-    /// 取出行内第一个 `"timestamp":"…"`，不解码整行。
-    public static func first(in line: UnsafeRawBufferPointer) -> Date? {
-        let needle: StaticString = "\"timestamp\":\""
-        guard let base = line.baseAddress,
-              let found = memmem(base, line.count, needle.utf8Start, needle.utf8CodeUnitCount) else { return nil }
-        let start = UnsafeRawPointer(found) - base + needle.utf8CodeUnitCount
-        guard let quote = memchr(base + start, 0x22, line.count - start) else { return nil }
-        let value = UnsafeRawBufferPointer(rebasing: line[start..<(UnsafeRawPointer(quote) - base)])
-        return parseFixed(value) ?? parse(String(decoding: value, as: UTF8.self))
+    static func parse(bytes: UnsafeRawBufferPointer) -> Date? {
+        if let date = parseFixed(bytes) { return date }
+        let text = String(decoding: bytes, as: UTF8.self)
+        return (try? Date(text, strategy: .iso8601))
+            ?? (try? Date(text, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
     }
 
     private static func parseFixed(_ bytes: UnsafeRawBufferPointer) -> Date? {

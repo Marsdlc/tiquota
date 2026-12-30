@@ -99,6 +99,15 @@ import Testing
         #expect(result.stdout.starts(with: Data("结果\n".utf8)))
     }
 
+    @Test func 结果与大量多余输出同时到达() async throws {
+        let result = try await Subprocess.converse(
+            // 先写入文件再一次性输出，保证两部分在同一次读取里到达
+            shell("f=$(mktemp); (echo 结果; head -c 60000 /dev/zero) > $f; cat $f; rm $f; sleep 30", limit: 1000),
+            opening: Data()
+        ) { _ in .finish }
+        #expect(result.stdout.starts(with: Data("结果\n".utf8)))
+    }
+
     @Test func 对方提前退出时写入不会导致崩溃() async throws {
         let result = try await Subprocess.converse(
             shell("exit 5"), opening: Data(repeating: 65, count: 500_000)
