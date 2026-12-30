@@ -191,9 +191,10 @@ public actor UsageStore {
     /// - 不同会话：是分叉时复制的历史，归最早的会话，结果与读取顺序无关。
     ///
     /// token 没有变化时保留原来的成本，官方调价不影响历史数据。
-    /// - Parameter replacing: 解析规则变化时，以新的结果为准，不比较哪份更完整
+    /// - Parameter replacing: 解析规则变化时，完全以新的结果为准
     private static func insertSQL(replacing: Bool) -> String {
         let sameSession = "session_id = excluded.session_id"
+        let mergesTime = replacing ? "0" : sameSession
         let takesNew = replacing ? "1" : "(session_id <> excluded.session_id OR excluded.output >= output)"
         let content = [
             "model", "price_tags", "input", "cache_read", "cache_write", "cache_write_1h", "output", "reasoning",
@@ -210,10 +211,10 @@ public actor UsageStore {
                 file_id = excluded.file_id,
                 session_id = excluded.session_id,
                 project = excluded.project,
-                started_at = CASE WHEN \(sameSession)
+                started_at = CASE WHEN \(mergesTime)
                     THEN min(coalesce(started_at, excluded.started_at), coalesce(excluded.started_at, started_at))
                     ELSE excluded.started_at END,
-                ended_at = CASE WHEN \(sameSession) THEN max(ended_at, excluded.ended_at) ELSE excluded.ended_at END,
+                ended_at = CASE WHEN \(mergesTime) THEN max(ended_at, excluded.ended_at) ELSE excluded.ended_at END,
                 cost_usd = CASE WHEN \(keepsCost) THEN cost_usd ELSE excluded.cost_usd END,
                 price_rev = CASE WHEN \(keepsCost) THEN price_rev ELSE excluded.price_rev END,
                 \(content.map { "\($0) = CASE WHEN \(takesNew) THEN excluded.\($0) ELSE \($0) END" }.joined(separator: ", "))

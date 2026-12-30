@@ -10,7 +10,7 @@ import TiquotaCore
 /// 旧会话用新版本继续时，同一个文件里前半段只有旧格式，所以不能按文件区分，要逐条判断。
 public struct CodexLogSource: SessionLogSource {
     public let provider = ProviderID.codex
-    public let parserVersion = 2
+    public let parserVersion = 3
     public let priceVendors = ["openai"]
     public let roots: [URL]
 
@@ -68,8 +68,10 @@ public struct CodexLogSource: SessionLogSource {
         var awaitsCount = false
         var requestAt: Date?
         var phase: PhaseTracker?
-        /// 已调用但还没有返回结果的工具数
-        var pendingCalls: Int?
+        /// 已调用但还没有返回结果的工具
+        var pendingCalls: Set<String> = []
+        /// 回合已结束。之后才到的工具结果不能让会话重新变成生成中
+        var isTurnEnded = false
     }
 
     private struct Line<Payload: Decodable>: Decodable {
@@ -100,6 +102,7 @@ public struct CodexLogSource: SessionLogSource {
         }
         let info: Info?
     }
+    private struct ToolCall: Decodable { let call_id: String? }
     private struct RawResponse: Decodable {
         struct Guardian: Decodable { let model: String? }
         let response_id: String?
@@ -118,7 +121,6 @@ public struct CodexLogSource: SessionLogSource {
         var events: [UsageEvent] = []
         var skipped = 0
         var phase = state.phase ?? PhaseTracker()
-        var pendingCalls = state.pendingCalls ?? 0
 
         func decode<T: Decodable>(_ type: T.Type, _ line: UnsafeRawBufferPointer) -> T? {
             let value = (try? decoder.decode(Line<T>.self, from: line.data))?.payload
@@ -175,7 +177,11 @@ public struct CodexLogSource: SessionLogSource {
                     guard total != previous else { return }
                     // 文件的第一条累计值可能包含之前的历史，只取最近一次的用量
                     let root = state.rootID ?? state.sessionID ?? Self.sessionID(from: file)
-                    let parts = [state.resets, total.input_tokens, total.cached_input_tokens, total.output_tokens]
+                    // 包含全部计数，避免分叉后各自产生的响应恰好相同
+                    let parts = [
+                        state.resets, total.input_tokens, total.cached_input_tokens, total.cache_write_input_tokens,
+                        total.output_tokens, total.reasoning_output_tokens,
+                    ]
                     append(
                         key: "count:\(root):" + parts.map { String($0 ?? 0) }.joined(separator: ":"), model: nil,
                         usage: difference ?? info.last_token_usage ?? total, at: at,
@@ -190,18 +196,23 @@ public struct CodexLogSource: SessionLogSource {
                     state.tier = decode(SettingsApplied.self, line)?.thread_settings.service_tier
                 case "task_started", "user_message":
                     state.requestAt = header.timestamp ?? state.requestAt
-                    if header.payloadType == "task_started" { pendingCalls = 0 }
+                    if header.payloadType == "task_started" { state.pendingCalls = [] }
+                    state.isTurnEnded = false
                     phase.enter(.generating, at: header.timestamp)
                 case "function_call", "custom_tool_call":
-                    pendingCalls += 1
+                    guard !state.isTurnEnded, let id = decode(ToolCall.self, line)?.call_id else { return }
+                    state.pendingCalls.insert(id)
                     phase.enter(.runningTool, at: header.timestamp)
                 case let type where type.hasSuffix("_output"):
                     // 工具全部返回后开始新一轮请求
+                    guard !state.isTurnEnded else { return }
                     state.requestAt = header.timestamp ?? state.requestAt
-                    pendingCalls = max(pendingCalls - 1, 0)
-                    if pendingCalls == 0 { phase.enter(.generating, at: header.timestamp) }
+                    guard let id = decode(ToolCall.self, line)?.call_id,
+                          state.pendingCalls.remove(id) != nil, state.pendingCalls.isEmpty else { return }
+                    phase.enter(.generating, at: header.timestamp)
                 case "task_complete", "turn_aborted":
-                    pendingCalls = 0
+                    state.pendingCalls = []
+                    state.isTurnEnded = true
                     phase.enter(.idle, at: header.timestamp)
                 default: break
                 }
@@ -209,7 +220,6 @@ public struct CodexLogSource: SessionLogSource {
             }
         }
         state.phase = phase
-        state.pendingCalls = pendingCalls
         return ParsedBatch(
             events: events, cursor: LogCursor(offset: offset, state: try JSONEncoder().encode(state)),
             skippedLines: skipped)

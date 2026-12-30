@@ -106,10 +106,20 @@ private func withDirectory(_ body: (URL) async throws -> Void) async throws {
         try await withDirectory { directory in
             let store = try UsageStore(url: directory.appending(path: "db"))
             try await commit(store, "/a", [event("不变"), event("修正", output: 10), event("消失")], usd: 99)
+            #expect(try await store.summarize(by: .provider).first?.lastUsedAt == start)
             // 官方已经调价；新规则修正了其中一条的 token 数，并且不再产生另一条
             try await commit(store, "/a", [event("不变"), event("修正", output: 4)], usd: 1, replacing: true)
             let row = try #require(try await store.summarize(by: .provider).first)
             #expect(row.requests == 2 && row.usd == 100 && row.tokens.output == 14)
+        }
+    }
+
+    @Test func 重新解析时以新的起止时间为准() async throws {
+        try await withDirectory { directory in
+            let store = try UsageStore(url: directory.appending(path: "db"))
+            try await commit(store, "/a", [event("1", at: 10)])
+            try await commit(store, "/a", [event("1", at: 5)], replacing: true)
+            #expect(try await store.summarize(by: .provider).first?.lastUsedAt == start + 5)
         }
     }
 
@@ -186,19 +196,24 @@ private struct TextSource: SessionLogSource {
     let priceVendors = ["anthropic"]
     let roots: [URL]
     var phase: SessionPhase?
+    var reportsOffset = false
+    /// 解析文件名含 `slow` 的文件时等待，用来模拟耗时很长的首次扫描
+    var delay: TimeInterval = 0
 
     func canParse(_ file: URL) -> Bool { file.pathExtension == "txt" }
 
     func activity(of file: URL, at cursor: LogCursor) -> SessionActivity? {
         phase.map {
             SessionActivity(
-                provider: provider, sessionID: "s", projectPath: nil, model: nil, phase: $0, since: start, updatedAt: start)
+                provider: provider, sessionID: "s", projectPath: nil,
+                model: reportsOffset ? "\(cursor.offset)" : nil, phase: $0, since: start, updatedAt: start)
         }
     }
 
     func parse(_ file: URL, from cursor: LogCursor?) throws -> ParsedBatch {
         var events: [UsageEvent] = []
         var skipped = 0
+        if file.lastPathComponent.contains("slow") { Thread.sleep(forTimeInterval: delay) }
         let offset = try LogReader.forEachLine(in: file, from: cursor?.offset ?? 0) { line in
             let parts = String(decoding: line, as: UTF8.self).split(separator: " ")
             guard parts.count == 3, let output = Int(parts[2]) else { skipped += 1; return }
@@ -339,6 +354,11 @@ private struct TextSource: SessionLogSource {
             // 重新启动后文件没有新内容，仍能恢复状态
             let restored = await firstUpdate(LogIngestor(sources: [source], store: store, catalog: catalog))
             #expect(restored?.activities.values.map(\.phase) == [.generating])
+            // 有新内容时，读完之前不能先上报上次保存的状态
+            try append("k2 s 2\n", to: file)
+            source.reportsOffset = true
+            let latest = await firstUpdate(LogIngestor(sources: [source], store: store, catalog: catalog))
+            #expect(latest?.activities.values.map(\.model) == ["14"])
             // 很久没有动静的文件不上报
             try FileManager.default.setAttributes([.modificationDate: Date() - 3600], ofItemAtPath: file.path)
             _ = try await LogIngestor(sources: [source], store: store, catalog: catalog).scan()
@@ -347,6 +367,73 @@ private struct TextSource: SessionLogSource {
             try await Task.sleep(for: .milliseconds(300))
             task.cancel()
             await task.value
+        }
+    }
+
+    @Test func 首次扫描期间优先处理新变化() async throws {
+        try await withDirectory { directory in
+            let logs = directory.appending(path: "logs")
+            try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+            for index in 0..<300 {
+                let file = logs.appending(path: "slow\(index).txt")
+                try Data("k\(index) s 1\n".utf8).write(to: file)
+                try FileManager.default.setAttributes([.modificationDate: Date() - 86_400], ofItemAtPath: file.path)
+            }
+            let live = logs.appending(path: "live.txt")
+            try Data("a s 1\n".utf8).write(to: live)
+            var source = TextSource(roots: [logs])
+            source.phase = .generating
+            source.reportsOffset = true
+            source.delay = 0.05
+            let ingestor = LogIngestor(
+                sources: [source], store: try UsageStore(url: directory.appending(path: "db")), catalog: catalog)
+            let (updates, continuation) = AsyncStream.makeStream(of: (String, String?).self)
+            let task = Task {
+                await ingestor.watch(onLive: { update in
+                    for (path, activity) in update.activities {
+                        continuation.yield((URL(filePath: path).lastPathComponent, activity.model))
+                    }
+                })
+            }
+            defer { task.cancel() }
+            var before = 0, iterator = updates.makeAsyncIterator()
+            // 最近修改过的文件最先处理
+            #expect(await iterator.next()?.0 == "live.txt")
+            try append("b s 1\n", to: live)
+            while let (name, model) = await iterator.next(), !(name == "live.txt" && model == "12") { before += 1 }
+            // 不需要等全部历史文件读完
+            #expect(before < 200)
+        }
+    }
+
+    @Test func 多个监听互不影响() async throws {
+        try await withDirectory { directory in
+            let logs = directory.appending(path: "logs")
+            try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+            try Data("a s 1\n".utf8).write(to: logs.appending(path: "a.txt"))
+            var source = TextSource(roots: [logs])
+            source.phase = .generating
+            let ingestor = LogIngestor(
+                sources: [source], store: try UsageStore(url: directory.appending(path: "db")), catalog: catalog)
+            let (updates, continuation) = AsyncStream.makeStream(of: String.self)
+            func watch(_ name: String) -> Task<Void, Never> {
+                Task {
+                    await ingestor.watch(onLive: { update in
+                        for path in update.activities.keys { continuation.yield(name + URL(filePath: path).lastPathComponent) }
+                    })
+                }
+            }
+            var iterator = updates.makeAsyncIterator()
+            let first = watch("一")
+            #expect(await iterator.next() == "一a.txt")
+            let second = watch("二")
+            while let name = await iterator.next(), name != "二a.txt" {}
+            first.cancel()
+            await first.value
+            try Data("b s 1\n".utf8).write(to: logs.appending(path: "b.txt"))
+            // 停止第一个监听后，第二个仍能收到新文件
+            while let name = await iterator.next(), name != "二b.txt" { #expect(name != "一b.txt") }
+            second.cancel()
         }
     }
 

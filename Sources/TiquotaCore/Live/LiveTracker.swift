@@ -107,10 +107,7 @@ struct LiveTracker {
         }
         let sessions = Set(samplesBySession.keys).union(activitiesBySession.keys).compactMap { id -> LiveSession? in
             let samples = samplesBySession[id] ?? []
-            // 子任务与主会话同时活动时，优先显示正在生成的，其次是最近有动静的
-            let activity = activitiesBySession[id]?.max {
-                (Self.rank($0.phase), $0.updatedAt) < (Self.rank($1.phase), $1.updatedAt)
-            }
+            let activity = Self.representative(of: activitiesBySession[id] ?? [])
             let phase = activity?.phase ?? .idle
             guard phase != .idle || !samples.isEmpty else { return nil }
             let latest = samples.max { $0.receivedAt < $1.receivedAt }
@@ -131,8 +128,26 @@ struct LiveTracker {
         let sampleTimes = samples.values.flatMap {
             [$0.receivedAt + activeDuration, $0.receivedAt + Self.clearDuration]
         }
-        let activityTimes = activities.values.filter { $0.phase != .idle }.map { $0.updatedAt + Self.activityTimeout }
+        // 空闲的会话只有在因速率而显示时，信息过期才会改变显示内容
+        let visible = Set(samples.values.map(\.session))
+        let activityTimes = activities.values.filter {
+            $0.phase != .idle || visible.contains(.init(provider: $0.provider, sessionID: $0.sessionID))
+        }.map { $0.updatedAt + Self.activityTimeout }
         return (sampleTimes + activityTimes).filter { $0 > now }.min()
+    }
+
+    /// 主会话和子任务同时活动时，选出最能代表整个会话的一个。
+    ///
+    /// 依次为生成中、执行工具、空闲，相同时取最近有动静的。不能只看谁最近有动静：
+    /// 几个子任务并行时，其中一个先结束，整个会话并没有空闲。
+    private static func representative(of activities: [SessionActivity]) -> SessionActivity? {
+        // 主会话停下后，在那之前就没有动静的子任务已经被中断，不会再写日志
+        let stopped = activities.filter { !$0.isSubtask }.max { $0.updatedAt < $1.updatedAt }
+            .flatMap { $0.phase == .idle ? $0.since : nil }
+        return activities.filter { activity in
+            guard activity.isSubtask, let stopped else { return true }
+            return activity.updatedAt > stopped
+        }.max { (rank($0.phase), $0.updatedAt) < (rank($1.phase), $1.updatedAt) }
     }
 
     private static func rank(_ phase: SessionPhase) -> Int {

@@ -18,10 +18,12 @@ public struct SessionActivity: Sendable, Equatable {
     public let since: Date
     /// 最后一条日志的时间
     public let updatedAt: Date
+    /// 子任务与主会话共用会话 ID
+    public let isSubtask: Bool
 
     public init(
         provider: ProviderID, sessionID: String, projectPath: String?, model: String?,
-        phase: SessionPhase, since: Date, updatedAt: Date
+        phase: SessionPhase, since: Date, updatedAt: Date, isSubtask: Bool = false
     ) {
         self.provider = provider
         self.sessionID = sessionID
@@ -30,6 +32,7 @@ public struct SessionActivity: Sendable, Equatable {
         self.phase = phase
         self.since = since
         self.updatedAt = updatedAt
+        self.isSubtask = isSubtask
     }
 }
 

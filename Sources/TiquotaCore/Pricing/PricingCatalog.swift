@@ -51,9 +51,8 @@ public struct PricingCatalog: Sendable {
 
     /// 随应用打包的备用价格，由 scripts/update-pricing.sh 生成。
     public static let bundledTable: PriceTable = {
-        guard let url = Bundle.module.url(forResource: "pricing-fallback", withExtension: "json"),
-              let data = try? Data(contentsOf: url),
-              let table = try? JSONDecoder.pricing.decode(PriceTable.self, from: data)
+        let data = Data(PackageResources.pricing_fallback_json)
+        guard let table = try? JSONDecoder.pricing.decode(PriceTable.self, from: data)
         else { return PriceTable(source: .bundled, fetchedAt: .distantPast, models: []) }
         return PriceTable(source: .bundled, fetchedAt: table.fetchedAt, models: table.models)
     }()

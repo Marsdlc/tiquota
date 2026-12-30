@@ -17,11 +17,12 @@ private func event(
 }
 
 private func activity(
-    _ phase: SessionPhase, session: String = "a", since: TimeInterval = 0, updated: TimeInterval? = nil, model: String = "m"
+    _ phase: SessionPhase, session: String = "a", since: TimeInterval = 0, updated: TimeInterval? = nil,
+    model: String = "m", isSubtask: Bool = false
 ) -> SessionActivity {
     SessionActivity(
         provider: sample, sessionID: session, projectPath: "/p", model: model, phase: phase,
-        since: start + since, updatedAt: start + (updated ?? since))
+        since: start + since, updatedAt: start + (updated ?? since), isSubtask: isSubtask)
 }
 
 @Suite struct LiveTrackerTests {
@@ -83,11 +84,38 @@ private func activity(
     @Test func 子任务与主会话合并显示() {
         let sessions = tracker([], [
             "/主": activity(.runningTool, since: 0, updated: 50, model: "大"),
-            "/子1": activity(.generating, since: 10, updated: 20, model: "小"),
-            "/子2": activity(.idle, since: 60),
+            "/子1": activity(.generating, since: 10, updated: 20, model: "小", isSubtask: true),
+            "/子2": activity(.idle, since: 60, isSubtask: true),
         ], at: 60).snapshot(now: start + 60).sessions
         #expect(sessions.count == 1)
         #expect(sessions[0].phase == .generating && sessions[0].model == "小" && sessions[0].since == start + 10)
+    }
+
+    @Test func 部分子任务结束时主会话仍在执行工具() {
+        let sessions = tracker([], [
+            "/主": activity(.runningTool, since: 0),
+            "/子1": activity(.idle, since: 50, isSubtask: true),
+            "/子2": activity(.runningTool, since: 40, isSubtask: true),
+        ], at: 60).snapshot(now: start + 60).sessions
+        #expect(sessions.map(\.phase) == [.runningTool])
+    }
+
+    @Test(arguments: [SessionPhase.generating, .runningTool])
+    func 主会话停下后忽略残留的子任务(phase: SessionPhase) {
+        let main = activity(.idle, since: 50, updated: 55)
+        // 用户中断时，子任务的日志停在中途
+        #expect(tracker([], ["/主": main, "/子": activity(phase, since: 30, isSubtask: true)], at: 60)
+            .snapshot(now: start + 60) == .empty)
+        // 后台子任务在主会话停下之后仍有动静
+        #expect(tracker([], ["/主": main, "/子": activity(phase, since: 30, updated: 52, isSubtask: true)], at: 60)
+            .snapshot(now: start + 60).sessions.map(\.phase) == [phase])
+    }
+
+    @Test func 空闲信息过期也会改变显示() {
+        let tracker = tracker([event("1")], ["/1": activity(.idle, since: -580, model: "旧")])
+        #expect(tracker.snapshot(now: start + 19).sessions[0].model == "旧")
+        #expect(tracker.snapshot(now: start + 21).sessions[0].model == "m")
+        #expect(tracker.nextChange(after: start + 8) == start + 20)
     }
 
     @Test func 活跃会话排在前面且顺序固定() {
@@ -128,18 +156,37 @@ private func activity(
 @Suite(.timeLimit(.minutes(1))) struct LiveMonitorTests {
     @Test func 内容变化时才通知() async throws {
         let monitor = LiveMonitor(tracker: LiveTracker(activeDuration: 0.3))
+        // 历史事件不产生通知：只收到订阅时的初始状态
+        let quiet = await monitor.updates()
+        let counting = Task { await quiet.reduce(0) { count, _ in count + 1 } }
+        await monitor.apply(LiveUpdate(events: [event("旧", ended: -1_000_000_000)]))
+        try await Task.sleep(for: .milliseconds(100))
+        counting.cancel()
+        #expect(await counting.value == 1)
+
         var updates = await monitor.updates().makeAsyncIterator()
         #expect(await updates.next() == .empty)
         let now = Date()
         let live = UsageEvent(
             provider: sample, key: "1", sessionID: "a", projectPath: nil, model: "m",
             startedAt: now - 1, endedAt: now, tokens: TokenCounts(output: 10))
-        // 历史事件不会产生通知，所以下一次收到的一定是有效的速率
-        await monitor.apply(LiveUpdate(events: [event("旧")]))
         await monitor.apply(LiveUpdate(events: [live]))
         #expect(await updates.next()?.rate?.isActive == true)
         // 没有新数据时，到时间自动变为过期
         #expect(await updates.next()?.rate?.isActive == false)
         #expect((0.3...1.3).contains(Date().timeIntervalSince(now)))
+    }
+
+    @Test func 订阅时重新计算而不是返回缓存() async {
+        let monitor = LiveMonitor(tracker: LiveTracker(activeDuration: 60))
+        let now = Date()
+        // 状态在 0.2 秒后超时
+        await monitor.apply(LiveUpdate(activities: ["/1": SessionActivity(
+            provider: sample, sessionID: "a", projectPath: nil, model: nil, phase: .generating,
+            since: now, updatedAt: now - LiveTracker.activityTimeout + 0.2)]))
+        await monitor.stopTimer()
+        try? await Task.sleep(for: .milliseconds(250))
+        var updates = await monitor.updates().makeAsyncIterator()
+        #expect(await updates.next() == .empty)
     }
 }

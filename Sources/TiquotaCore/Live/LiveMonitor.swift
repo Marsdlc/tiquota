@@ -4,11 +4,14 @@ import Foundation
 public actor LiveMonitor {
     private var tracker: LiveTracker
     private var current = LiveSnapshot.empty
-    private var timer: Task<Void, Never>?
+    private var timer: (any DispatchSourceTimer)?
     private var subscribers: [UUID: AsyncStream<LiveSnapshot>.Continuation] = [:]
 
     public init() { self.init(tracker: LiveTracker()) }
+
     init(tracker: LiveTracker) { self.tracker = tracker }
+
+    deinit { timer?.cancel() }
 
     public func apply(_ update: LiveUpdate) {
         tracker.apply(update, now: Date())
@@ -17,6 +20,7 @@ public actor LiveMonitor {
 
     /// 订阅后立即收到当前状态。处理不及时时，只保留最新的一份。
     public func updates() -> AsyncStream<LiveSnapshot> {
+        refresh()
         let id = UUID()
         let (stream, continuation) = AsyncStream.makeStream(of: LiveSnapshot.self, bufferingPolicy: .bufferingNewest(1))
         subscribers[id] = continuation
@@ -34,15 +38,28 @@ public actor LiveMonitor {
             current = snapshot
             for continuation in subscribers.values { continuation.yield(snapshot) }
         }
-        timer?.cancel()
-        timer = tracker.nextChange(after: now).map { time in
-            Task { [weak self] in
-                // 稍晚一点醒来，确保已经过了变化的时间点
-                try? await Task.sleep(for: .seconds(time.timeIntervalSince(now) + 0.01))
-                guard !Task.isCancelled else { return }
-                await self?.refresh()
-            }
+        stopTimer()
+        if let next = tracker.nextChange(after: now) { startTimer(at: next) }
+    }
+
+    /// 过期时间按系统时间计算，所以用系统时间定时：睡眠唤醒或调整时间后仍能及时触发。
+    private func startTimer(at time: Date) {
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        // 稍晚一点触发，确保已经过了变化的时间点
+        let seconds = time.timeIntervalSince1970 + 0.01
+        let whole = seconds.rounded(.down)
+        let spec = timespec(tv_sec: Int(whole), tv_nsec: Int((seconds - whole) * 1e9))
+        timer.schedule(wallDeadline: DispatchWallTime(timespec: spec), leeway: .milliseconds(50))
+        timer.setEventHandler { [weak self] in
+            Task { await self?.refresh() }
         }
+        timer.resume()
+        self.timer = timer
+    }
+
+    func stopTimer() {
+        timer?.cancel()
+        timer = nil
     }
 
     private func unsubscribe(_ id: UUID) { subscribers[id] = nil }

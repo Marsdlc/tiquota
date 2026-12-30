@@ -4,7 +4,7 @@ import TiquotaCore
 /// 解析 Claude Code 的会话日志。
 public struct ClaudeLogSource: SessionLogSource {
     public let provider = ProviderID.claude
-    public let parserVersion = 2
+    public let parserVersion = 3
     public let priceVendors = ["anthropic"]
     public let roots: [URL]
 
@@ -39,6 +39,20 @@ public struct ClaudeLogSource: SessionLogSource {
         let params: Parameters?
     }
     private struct UserLine: Decodable { let cwd: String? }
+
+    /// 用户中断时写入的消息。只看消息自身的文字，不看工具结果里的内容。
+    private struct InterruptionLine: Decodable {
+        struct Message: Decodable { let content: [Block] }
+        struct Block: Decodable {
+            let type: String
+            let text: String?
+        }
+        let message: Message
+
+        var isInterruption: Bool {
+            message.content.contains { $0.type == "text" && $0.text?.hasPrefix("[Request interrupted by user") == true }
+        }
+    }
 
     private struct AssistantLine: Decodable {
         struct Message: Decodable {
@@ -130,7 +144,8 @@ public struct ClaudeLogSource: SessionLogSource {
             case "user":
                 state.lastInputAt = header.timestamp ?? state.lastInputAt
                 if state.project == nil { state.project = (try? decoder.decode(UserLine.self, from: line.data))?.cwd }
-                if line.contains("\"text\":\"[Request interrupted by user") {
+                if line.contains("[Request interrupted by user"),
+                   (try? decoder.decode(InterruptionLine.self, from: line.data))?.isInterruption == true {
                     phase.enter(.idle, at: header.timestamp)
                 } else if state.requests.isEmpty {
                     // 旧版日志没有请求记录，用户输入和工具结果之后就是新的请求
@@ -150,7 +165,8 @@ public struct ClaudeLogSource: SessionLogSource {
               let phase = state.phase, let since = phase.since, let updatedAt = phase.updatedAt else { return nil }
         return SessionActivity(
             provider: provider, sessionID: state.sessionID ?? file.deletingPathExtension().lastPathComponent,
-            projectPath: state.project, model: state.model, phase: phase.phase, since: since, updatedAt: updatedAt)
+            projectPath: state.project, model: state.model, phase: phase.phase, since: since, updatedAt: updatedAt,
+            isSubtask: file.pathComponents.contains("subagents"))
     }
 
     private static func tokens(_ usage: AssistantLine.Usage) -> TokenCounts {

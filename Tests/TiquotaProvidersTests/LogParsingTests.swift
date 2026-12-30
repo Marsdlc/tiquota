@@ -147,7 +147,8 @@ private func parseLineByLine(_ source: any SessionLogSource, _ lines: [String], 
     }
 
     @Test func 会话状态() throws {
-        let interrupted = #"{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]},"timestamp":"\#(time(9))"}"#
+        // 字段之间的空格不影响识别
+        let interrupted = #"{"type":"user","message":{"content":[{"type":"text", "text" : "[Request interrupted by user for tool use]"}]},"timestamp":"\#(time(9))"}"#
         let lines = [
             request("r", 1), stopped("tool_use", 3), user(4), request("r2", 5), stopped("end_turn", 6),
             request("r3", 7), stopped("tool_use", 8), interrupted, request("r4", 10), stopped("stop_sequence", 11, model: "<synthetic>"),
@@ -161,6 +162,19 @@ private func parseLineByLine(_ source: any SessionLogSource, _ lines: [String], 
         #expect(try phases(source, lines, name: "s.jsonl") == [
             .generating, .runningTool, .runningTool, .generating, .idle, .generating, .runningTool, .idle, .generating, .idle,
         ])
+    }
+
+    @Test func 工具结果里的中断文字不影响状态() throws {
+        let result = #"{"type":"user","message":{"content":[{"type":"tool_result","content":[{"type":"text","text":"[Request interrupted by user]"}]}]},"toolUseResult":{"text":"[Request interrupted by user]"},"timestamp":"\#(time(4))"}"#
+        #expect(try phases(source, [request("r", 1), stopped("tool_use", 3), result], name: "s.jsonl").last == .runningTool)
+    }
+
+    @Test func 识别子任务() throws {
+        try withLog("s.jsonl", [request("r", 1)]) { file throws in
+            let cursor = try source.parse(file, from: nil).cursor
+            #expect(source.activity(of: file, at: cursor)?.isSubtask == false)
+            #expect(source.activity(of: URL(filePath: "/p/s/subagents/agent-1.jsonl"), at: cursor)?.isSubtask == true)
+        }
     }
 
     @Test func 发出请求时就能知道模型() throws {
@@ -279,6 +293,17 @@ private func parseLineByLine(_ source: any SessionLogSource, _ lines: [String], 
         #expect(third.map(\.sessionID) == ["c"])
     }
 
+    @Test func 分叉后各自产生的响应不会互相覆盖() throws {
+        let history = count(1, total: usage(100, 0, 10), last: usage(100, 0, 10))
+        let left = try parse([meta("a"), model("m"), history, count(2, total: usage(150, 0, 20), last: usage(50, 0, 10))])
+        let right = try parse([
+            meta("b", fork: "a"), meta("a"), model("m"), history,
+            count(3, total: usage(150, 0, 20), last: usage(50, 0, 10)).replacing(
+                #""reasoning_output_tokens":1"#, with: #""reasoning_output_tokens":7"#),
+        ])
+        #expect(left[0].key == right[0].key && left[1].key != right[1].key)
+    }
+
     @Test func 计数重置后累计值相同仍是不同请求() throws {
         let events = try parse([
             meta(), model("m"),
@@ -312,25 +337,32 @@ private func parseLineByLine(_ source: any SessionLogSource, _ lines: [String], 
     }
 
     @Test func 会话状态() throws {
-        func item(_ second: Int, _ type: String) -> String { line(second, "response_item", #"{"type":"\#(type)"}"#) }
+        func item(_ second: Int, _ type: String, _ id: String = "a") -> String {
+            line(second, "response_item", #"{"type":"\#(type)","call_id":"\#(id)"}"#)
+        }
         func message(_ second: Int, _ type: String) -> String { line(second, "event_msg", #"{"type":"\#(type)"}"#) }
         let lines = [
-            message(1, "task_started"), item(2, "function_call"), item(2, "custom_tool_call"), record("r1", 2, usage(1, 0, 1)),
+            message(1, "task_started"), item(2, "function_call"), item(2, "custom_tool_call", "b"), record("r1", 2, usage(1, 0, 1)),
             // 两个工具并行，全部返回后才算开始生成
-            item(4, "custom_tool_call_output"), item(6, "function_call_output"), record("r2", 8, usage(1, 0, 1)),
+            item(4, "custom_tool_call_output", "b"), item(5, "custom_tool_call_output", "b"),
+            item(6, "function_call_output"), record("r2", 8, usage(1, 0, 1)),
             message(8, "task_complete"), message(9, "task_started"), item(10, "function_call"), message(11, "turn_aborted"),
+            // 中断之后才到的工具结果，不能让会话重新变成生成中
+            item(11, "function_call_output"),
             message(12, "task_started"),
         ]
         #expect(try phases(source, lines, name: name) == [
-            .generating, .runningTool, .runningTool, .runningTool, .runningTool, .generating, .generating,
-            .idle, .generating, .runningTool, .idle, .generating,
+            .generating, .runningTool, .runningTool, .runningTool, .runningTool, .runningTool, .generating, .generating,
+            .idle, .generating, .runningTool, .idle, .idle, .generating,
         ])
     }
 
     @Test func 归档的会话没有实时状态() throws {
-        let cursor = LogCursor(offset: 0, state: Data(#"{"awaitsCount":false,"resets":0,"phase":{"phase":"generating","since":0,"updatedAt":0}}"#.utf8))
-        #expect(source.activity(of: URL(filePath: "/a.jsonl"), at: cursor)?.phase == .generating)
-        #expect(source.activity(of: URL(filePath: "/a.jsonl.zst"), at: cursor) == nil)
+        try withLog(name, [line(1, "event_msg", #"{"type":"task_started"}"#)]) { file throws in
+            let cursor = try source.parse(file, from: nil).cursor
+            #expect(source.activity(of: file, at: cursor)?.phase == .generating)
+            #expect(source.activity(of: file.appendingPathExtension("zst"), at: cursor) == nil)
+        }
     }
 
     @Test func 没有会话信息时使用文件名() throws {

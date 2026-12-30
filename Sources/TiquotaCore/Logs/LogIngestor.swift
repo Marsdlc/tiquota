@@ -10,12 +10,22 @@ public struct ScanReport: Sendable, Equatable {
     public var skippedLines = 0
     /// 无法读取的文件，下次扫描会重试
     public var failedFiles: [String] = []
+
+    mutating func add(_ other: ScanReport) {
+        files += other.files
+        parsedFiles += other.parsedFiles
+        events += other.events
+        skippedLines += other.skippedLines
+        failedFiles += other.failedFiles
+    }
 }
 
 /// 增量读取本地会话日志，计算成本后写入数据库。
 public actor LogIngestor {
     /// 弥补漏掉的文件事件
     static let fullScanInterval: TimeInterval = 10 * 60
+    /// 完整扫描每批处理的文件数。两批之间可以先处理刚刚变化的文件。
+    static let batchSize = 48
 
     private struct Candidate: Sendable {
         let source: any SessionLogSource
@@ -34,7 +44,7 @@ public actor LogIngestor {
     private var catalog: PricingCatalog
     private var records: [String: LogFileRecord]?
     private var lastJob: Task<ScanReport, any Error>?
-    private var onLive: (@Sendable (LiveUpdate) async -> Void)?
+    private var liveHandlers: [UUID: @Sendable (LiveUpdate) async -> Void] = [:]
 
     public init(sources: [any SessionLogSource], store: UsageStore, catalog: PricingCatalog) {
         self.sources = sources
@@ -56,7 +66,16 @@ public actor LogIngestor {
     /// 完整扫描全部目录，只处理新增或变化的内容。
     @discardableResult
     public func scan() async throws -> ScanReport {
-        try await enqueue { try await self.process(self.listAllFiles(), isFullScan: true) }
+        // 最近修改过的先处理，实时状态不用等全部历史文件读完
+        let files = listAllFiles().map { (file: $0, modifiedAt: Self.modificationTime($0.1)) }
+            .sorted { $0.modifiedAt > $1.modifiedAt }.map(\.file)
+        var report = ScanReport()
+        for start in stride(from: 0, to: files.count, by: Self.batchSize) {
+            let batch = Array(files[start..<min(start + Self.batchSize, files.count)])
+            report.add(try await enqueue { try await self.process(batch, restoresActivity: true) })
+        }
+        _ = try await enqueue { try await self.forgetMissingFiles(present: Set(files.map(\.1))) }
+        return report
     }
 
     /// 持续监听并写入，直到任务取消。会先做一次完整扫描。
@@ -67,35 +86,39 @@ public actor LogIngestor {
         onLive: (@Sendable (LiveUpdate) async -> Void)? = nil,
         onScan: @escaping @Sendable (Result<ScanReport, any Error>) -> Void = { _ in }
     ) async {
-        self.onLive = onLive
-        let (changes, continuation) = AsyncStream.makeStream(of: DirectoryWatcher.Change.self)
+        let id = UUID()
+        liveHandlers[id] = onLive
+        defer { liveHandlers[id] = nil }
+
+        @Sendable func report(_ scan: () async throws -> ScanReport) async {
+            do {
+                let result = try await scan()
+                if result.parsedFiles > 0 || !result.failedFiles.isEmpty { onScan(.success(result)) }
+            } catch {
+                onScan(.failure(error))
+            }
+        }
+
+        let (changes, continuation) = AsyncStream.makeStream(of: Set<String>.self)
+        let (rescans, rescan) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
         // 先开始监听再扫描，避免漏掉两者之间的变化
-        let watcher = DirectoryWatcher(directories: roots.map(\.path)) { continuation.yield($0) }
-        let timer = Task {
-            while !Task.isCancelled {
-                continuation.yield(.needsFullScan)
-                try? await Task.sleep(for: .seconds(Self.fullScanInterval))
+        let watcher = DirectoryWatcher(directories: roots.map(\.path)) { change in
+            switch change {
+            case .files(let paths): continuation.yield(paths)
+            case .needsFullScan: rescan.yield()
             }
         }
-        await withTaskCancellationHandler {
-            for await change in changes {
-                let result: Result<ScanReport, any Error>
-                do {
-                    switch change {
-                    case .needsFullScan: result = .success(try await scan())
-                    case .files(let paths): result = .success(try await scan(paths: paths))
-                    }
-                } catch {
-                    result = .failure(error)
+        // 完整扫描和增量更新分开进行，前者不会挡住后者
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                while !Task.isCancelled {
+                    rescan.yield()
+                    try? await Task.sleep(for: .seconds(Self.fullScanInterval))
                 }
-                if case .success(let report) = result, report.parsedFiles == 0, report.failedFiles.isEmpty { continue }
-                onScan(result)
             }
-        } onCancel: {
-            continuation.finish()
+            group.addTask { for await _ in rescans { await report { try await self.scan() } } }
+            group.addTask { for await paths in changes { await report { try await self.scan(paths: paths) } } }
         }
-        timer.cancel()
-        self.onLive = nil
         withExtendedLifetime(watcher) {}
     }
 
@@ -107,7 +130,7 @@ public actor LogIngestor {
             }.map { (source, $0) }
         }
         if files.isEmpty { return ScanReport() }
-        return try await enqueue { try await self.process(files, isFullScan: false) }
+        return try await enqueue { try await self.process(files, restoresActivity: false) }
     }
 
     // MARK: - 执行
@@ -123,23 +146,24 @@ public actor LogIngestor {
         return try await task.value
     }
 
-    private func process(_ files: [(any SessionLogSource, String)], isFullScan: Bool) async throws -> ScanReport {
+    /// - Parameter restoresActivity: 没有新内容的文件是否也上报状态，用于启动时恢复
+    private func process(_ files: [(any SessionLogSource, String)], restoresActivity: Bool) async throws -> ScanReport {
         let known: [String: LogFileRecord]
         if let records { known = records } else { known = try await store.fileRecords() }
         var updated = known
         var report = ScanReport(files: files.count)
         let candidates = files.compactMap { Self.candidate($0.1, source: $0.0, known: known[$0.1]) }
 
-        if isFullScan, let onLive {
-            // 启动时没有新内容的文件，也可能正处于生成中
+        if restoresActivity, !liveHandlers.isEmpty {
+            // 有新内容的文件等解析后再上报，否则会先显示一个过时的状态
+            let changed = Set(candidates.map(\.path))
             let recent = Date().timeIntervalSince1970 - LiveTracker.activityTimeout
-            let update = LiveUpdate(activities: Dictionary(files.compactMap { source, path in
-                known[path].flatMap { record in
-                    guard record.modifiedAt > recent else { return nil }
-                    return source.activity(of: URL(filePath: path), at: record.cursor).map { (path, $0) }
-                }
-            }, uniquingKeysWith: { first, _ in first }))
-            if !update.isEmpty { await onLive(update) }
+            var update = LiveUpdate()
+            for (source, path) in files where !changed.contains(path) {
+                guard let record = known[path], record.modifiedAt > recent else { continue }
+                update.activities[path] = source.activity(of: URL(filePath: path), at: record.cursor)
+            }
+            await sendLive(update)
         }
 
         // 解析占用 CPU，限制并发数，避免影响其他程序
@@ -159,7 +183,7 @@ public actor LogIngestor {
                     report.failedFiles.append(candidate.path)
                     continue
                 }
-                if let onLive { await onLive(Self.liveUpdate(candidate.source, candidate.path, batch)) }
+                if !liveHandlers.isEmpty { await sendLive(Self.liveUpdate(candidate.source, candidate.path, batch)) }
                 let record = LogFileRecord(
                     path: candidate.path, provider: candidate.source.provider, inode: candidate.inode,
                     size: candidate.size, modifiedAt: candidate.modifiedAt,
@@ -173,14 +197,21 @@ public actor LogIngestor {
             }
         }
 
-        if isFullScan {
-            let present = Set(files.map(\.1))
-            let missing = updated.keys.filter { !present.contains($0) && access($0, F_OK) != 0 }
-            if !missing.isEmpty { try await store.forgetFiles(missing) }
-            for path in missing { updated[path] = nil }
-        }
         records = updated
         return report
+    }
+
+    /// 源日志已删除时清理读取记录，统计数据保留。
+    private func forgetMissingFiles(present: Set<String>) async throws -> ScanReport {
+        let missing = (records ?? [:]).keys.filter { !present.contains($0) && access($0, F_OK) != 0 }
+        if !missing.isEmpty { try await store.forgetFiles(missing) }
+        for path in missing { records?[path] = nil }
+        return ScanReport()
+    }
+
+    private func sendLive(_ update: LiveUpdate) async {
+        guard !update.isEmpty else { return }
+        for handler in liveHandlers.values { await handler(update) }
     }
 
     private static func liveUpdate(
@@ -237,6 +268,11 @@ public actor LogIngestor {
     }
 
     // MARK: - 目录
+
+    private static func modificationTime(_ path: String) -> Int {
+        var info = stat()
+        return stat(path, &info) == 0 ? info.st_mtimespec.tv_sec : 0
+    }
 
     private var roots: [URL] { sources.flatMap(Self.realRoots) }
 
