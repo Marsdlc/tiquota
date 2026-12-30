@@ -2,25 +2,14 @@ import Foundation
 import TiquotaCore
 import TiquotaProviders
 
-/// 数据目录。可以用环境变量指定，方便测试时不影响正式数据。
-enum DataDirectory {
-    static var url: URL {
-        ProcessInfo.processInfo.environment["TIQUOTA_DATA_DIR"].map { URL(filePath: $0, directoryHint: .isDirectory) }
-            ?? URL.applicationSupportDirectory.appending(path: "Tiquota", directoryHint: .isDirectory)
-    }
-
-    static func openStore() throws -> UsageStore { try UsageStore(url: url.appending(path: "tiquota.sqlite")) }
-    static func pricing() -> PricingUpdater { PricingUpdater(directory: url) }
-}
-
 enum UsageCommand {
     /// 扫描日志并返回数据库。提示信息写到标准错误，不影响统计结果的输出。
     static func ingest(providers: [ProviderDescriptor]) async throws -> UsageStore {
-        let updater = DataDirectory.pricing()
+        let updater = AppPaths.pricingUpdater()
         for outcome in await updater.refresh() {
             if case .failed(let reason) = outcome.result { note("价格表 \(outcome.source.rawValue) 更新失败：\(reason)") }
         }
-        let store = try DataDirectory.openStore()
+        let store = try AppPaths.openStore()
         let ingestor = LogIngestor(sources: providers.compactMap(\.logs), store: store, catalog: await updater.catalog)
         let start = ContinuousClock.now
         let report = try await ingestor.scan()
@@ -79,7 +68,7 @@ enum UsageCommand {
 
 enum PricesCommand {
     static func run(names: [String], update: Bool, fallbackPath: String?) async throws {
-        let updater = DataDirectory.pricing()
+        let updater = AppPaths.pricingUpdater()
         for outcome in await updater.refresh(force: update) {
             let text = switch outcome.result {
             case .updated: "已更新"

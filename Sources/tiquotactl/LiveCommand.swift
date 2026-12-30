@@ -5,9 +5,9 @@ enum LiveCommand {
     static func run(providers: [ProviderDescriptor]) async throws {
         setvbuf(stdout, nil, _IOLBF, 0)
         let isTerminal = isatty(STDOUT_FILENO) == 1
-        let store = try DataDirectory.openStore()
+        let store = try AppPaths.openStore()
         let ingestor = LogIngestor(
-            sources: providers.compactMap(\.logs), store: store, catalog: await DataDirectory.pricing().catalog)
+            sources: providers.compactMap(\.logs), store: store, catalog: await AppPaths.pricingUpdater().catalog)
         let monitor = LiveMonitor()
         let watching = Task {
             await ingestor.watch(onLive: { await monitor.apply($0) }, onScan: { result in

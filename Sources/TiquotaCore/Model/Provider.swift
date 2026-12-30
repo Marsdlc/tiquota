@@ -13,15 +13,18 @@ public struct ProviderID: RawRepresentable, Hashable, Sendable, Codable, CustomS
 public struct ProviderDescriptor: Sendable, Identifiable {
     public let id: ProviderID
     public let displayName: String
+    /// 命令行程序的名称，例如 `agy`
+    public let command: String
     public let quota: (any QuotaSource)?
     public let logs: (any SessionLogSource)?
 
     public init(
-        id: ProviderID, displayName: String,
+        id: ProviderID, displayName: String, command: String = "",
         quota: (any QuotaSource)? = nil, logs: (any SessionLogSource)? = nil
     ) {
         self.id = id
         self.displayName = displayName
+        self.command = command
         self.quota = quota
         self.logs = logs
     }

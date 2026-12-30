@@ -14,6 +14,7 @@ public actor QuotaScheduler {
     private var inFlight: [ProviderID: Task<QuotaState, Never>] = [:]
     private var subscribers: [UUID: AsyncStream<QuotaState>.Continuation] = [:]
     private var isRunning = false
+    private var disabled: Set<ProviderID> = []
 
     /// - Parameter stagger: 启动和唤醒时，相邻两家之间错开的秒数
     public init(
@@ -79,11 +80,18 @@ public actor QuotaScheduler {
         for id in order where inFlight[id] == nil { schedule(id) }
     }
 
+    /// 停用的工具不再查询，已有的数据保留。重新启用后立即补查。
+    public func setDisabled(_ providers: Set<ProviderID>) {
+        guard providers != disabled else { return }
+        disabled = providers
+        for id in order where inFlight[id] == nil { schedule(id) }
+    }
+
     private func schedule(_ id: ProviderID, extraDelay: TimeInterval = 0) {
         timers.removeValue(forKey: id)?.cancel()
         guard var state = states[id] else { return }
         let current = now()
-        let next = isRunning
+        let next = isRunning && !disabled.contains(id)
             ? RefreshPlanner.nextRefresh(for: state, interval: policy.interval(for: id), now: current)
             : nil
         if state.nextRefreshAt != next {
@@ -116,7 +124,7 @@ public actor QuotaScheduler {
 
     public func refreshAll() async {
         await withTaskGroup(of: Void.self) { group in
-            for id in order {
+            for id in order where !disabled.contains(id) {
                 group.addTask { await self.refresh(id) }
             }
         }

@@ -219,6 +219,22 @@ private func eventually(_ condition: () async -> Bool, sourceLocation: SourceLoc
         await eventually { await source.calls == 2 }
     }
 
+    @Test func 停用后不再查询且重新启用时补查() async {
+        let clock = FakeClock()
+        let sources = [FakeSource([.success(snapshot())]), FakeSource([.success(snapshot())])]
+        let scheduler = make(sources, clock: clock)
+        await scheduler.setDisabled([sample])
+        await scheduler.start()
+        await eventually { clock.pendingDelays == [2] }
+        await scheduler.refreshAll()
+        #expect(await sources[0].calls == 0)
+        #expect(await sources[1].calls == 1)
+        await scheduler.setDisabled([])
+        await eventually { clock.pendingDelays == [0, 300] }
+        clock.advance(0)
+        await eventually { await sources[0].calls == 1 }
+    }
+
     @Test func 修改频率立即生效() async {
         let clock = FakeClock()
         let source = FakeSource([.success(snapshot())])

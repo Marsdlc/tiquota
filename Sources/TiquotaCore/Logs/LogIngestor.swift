@@ -24,8 +24,8 @@ public struct ScanReport: Sendable, Equatable {
 public actor LogIngestor {
     /// 弥补漏掉的文件事件
     static let fullScanInterval: TimeInterval = 10 * 60
-    /// 完整扫描每批处理的文件数。两批之间可以先处理刚刚变化的文件。
-    static let batchSize = 48
+    /// 每批处理的文件数。两批之间可以先处理刚刚变化的文件。
+    static let batchSize = 12
 
     private struct Candidate: Sendable {
         let source: any SessionLogSource
@@ -66,14 +66,8 @@ public actor LogIngestor {
     /// 完整扫描全部目录，只处理新增或变化的内容。
     @discardableResult
     public func scan() async throws -> ScanReport {
-        // 最近修改过的先处理，实时状态不用等全部历史文件读完
-        let files = listAllFiles().map { (file: $0, modifiedAt: Self.modificationTime($0.1)) }
-            .sorted { $0.modifiedAt > $1.modifiedAt }.map(\.file)
-        var report = ScanReport()
-        for start in stride(from: 0, to: files.count, by: Self.batchSize) {
-            let batch = Array(files[start..<min(start + Self.batchSize, files.count)])
-            report.add(try await enqueue { try await self.process(batch, restoresActivity: true) })
-        }
+        let files = listAllFiles()
+        let report = try await processInBatches(files, restoresActivity: true)
         _ = try await enqueue { try await self.forgetMissingFiles(present: Set(files.map(\.1))) }
         return report
     }
@@ -117,7 +111,14 @@ public actor LogIngestor {
                 }
             }
             group.addTask { for await _ in rescans { await report { try await self.scan() } } }
-            group.addTask { for await paths in changes { await report { try await self.scan(paths: paths) } } }
+            group.addTask {
+                // 系统可能一次送来大量变化。各批变化分别处理，后到的不用等前面的全部完成
+                await withDiscardingTaskGroup { group in
+                    for await paths in changes {
+                        group.addTask { await report { try await self.scan(paths: paths) } }
+                    }
+                }
+            }
         }
         withExtendedLifetime(watcher) {}
     }
@@ -129,8 +130,21 @@ public actor LogIngestor {
                 source.canParse(URL(filePath: path)) && roots.contains { path.hasPrefix($0) }
             }.map { (source, $0) }
         }
-        if files.isEmpty { return ScanReport() }
-        return try await enqueue { try await self.process(files, restoresActivity: false) }
+        return try await processInBatches(files, restoresActivity: false)
+    }
+
+    /// 最近修改过的先处理，实时状态不用等其他文件读完。
+    private func processInBatches(
+        _ files: [(any SessionLogSource, String)], restoresActivity: Bool
+    ) async throws -> ScanReport {
+        let sorted = files.map { (file: $0, modifiedAt: Self.modificationTime($0.1)) }
+            .sorted { $0.modifiedAt > $1.modifiedAt }.map(\.file)
+        var report = ScanReport()
+        for start in stride(from: 0, to: sorted.count, by: Self.batchSize) {
+            let batch = Array(sorted[start..<min(start + Self.batchSize, sorted.count)])
+            report.add(try await enqueue { try await self.process(batch, restoresActivity: restoresActivity) })
+        }
+        return report
     }
 
     // MARK: - 执行
@@ -269,9 +283,10 @@ public actor LogIngestor {
 
     // MARK: - 目录
 
-    private static func modificationTime(_ path: String) -> Int {
+    private static func modificationTime(_ path: String) -> Double {
         var info = stat()
-        return stat(path, &info) == 0 ? info.st_mtimespec.tv_sec : 0
+        guard stat(path, &info) == 0 else { return 0 }
+        return Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9
     }
 
     private var roots: [URL] { sources.flatMap(Self.realRoots) }

@@ -14,9 +14,14 @@ let package = Package(
             resources: [.embedInCode("Resources/pricing-fallback.json")]),
         // 各家工具的接入实现
         .target(name: "TiquotaProviders", dependencies: ["TiquotaCore"]),
+        // 界面和应用状态，拆成库以便测试
+        .target(name: "TiquotaUI", dependencies: ["TiquotaProviders"]),
+        // 菜单栏应用，只有入口
+        .executableTarget(name: "Tiquota", dependencies: ["TiquotaUI"]),
         // 命令行工具，用于在没有界面时查看和验证数据
         .executableTarget(name: "tiquotactl", dependencies: ["TiquotaProviders"]),
         .testTarget(name: "TiquotaCoreTests", dependencies: ["TiquotaCore"]),
         .testTarget(name: "TiquotaProvidersTests", dependencies: ["TiquotaProviders", "TiquotaCore"]),
+        .testTarget(name: "TiquotaUITests", dependencies: ["TiquotaUI", "TiquotaCore", "TiquotaProviders"]),
     ]
 )

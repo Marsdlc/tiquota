@@ -397,12 +397,16 @@ private struct TextSource: SessionLogSource {
             }
             defer { task.cancel() }
             var before = 0, iterator = updates.makeAsyncIterator()
-            // 最近修改过的文件最先处理
-            #expect(await iterator.next()?.0 == "live.txt")
+            // 最近修改过的文件最先处理。系统可能先送来样本文件的创建事件，所以允许多等一批
+            while let (name, _) = await iterator.next(), name != "live.txt" { before += 1 }
+            #expect(before <= LogIngestor.batchSize * 2)
+            before = 0
             try append("b s 1\n", to: live)
+            let begin = ContinuousClock.now
             while let (name, model) = await iterator.next(), !(name == "live.txt" && model == "12") { before += 1 }
-            // 不需要等全部历史文件读完
-            #expect(before < 200)
+            // 全部历史文件要读 2.5 秒以上，实时更新不需要等它们
+            let elapsed = ContinuousClock.now - begin
+            #expect(elapsed < .seconds(1.5), "用时 \(elapsed)，之前处理了 \(before) 个文件")
         }
     }
 

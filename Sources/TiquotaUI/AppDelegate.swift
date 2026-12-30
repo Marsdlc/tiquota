@@ -1,0 +1,95 @@
+import AppKit
+import SwiftUI
+
+@MainActor
+public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private let model = AppModel()
+    private var statusItem: StatusItemController?
+    private var panel: PanelController?
+    private var settingsWindow: NSWindow?
+
+    public override init() { super.init() }
+
+    public func applicationDidFinishLaunching(_ notification: Notification) {
+        // 只保留一个实例，否则菜单栏会出现两个图标
+        if let id = Bundle.main.bundleIdentifier,
+           NSRunningApplication.runningApplications(withBundleIdentifier: id).contains(where: { $0 != .current }) {
+            NSApp.terminate(nil)
+            return
+        }
+        NSApp.setActivationPolicy(.accessory)
+        NSApp.mainMenu = Self.mainMenu()
+        panel = PanelController(model: model, onSettings: { [weak self] in self?.showSettings() })
+        statusItem = StatusItemController(model: model, onClick: { [weak self] in self?.statusItemClicked() })
+        panel?.onClose = { [weak self] in self?.statusItem?.button?.highlight(false) }
+        Task {
+            await model.start()
+            #if DEBUG
+            // 开发时自动打开面板，方便截图核对
+            if ProcessInfo.processInfo.environment["TIQUOTA_OPEN_PANEL"] != nil { statusItemClicked() }
+            #endif
+        }
+    }
+
+    /// 应用已在运行时再次双击，直接打开设置。
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        showSettings()
+        return false
+    }
+
+    private func statusItemClicked() {
+        guard let button = statusItem?.button, let panel else { return }
+        if panel.isOpen { return panel.close() }
+        if NSApp.currentEvent?.type == .rightMouseDown { return showMenu(from: button) }
+        panel.open(below: button)
+        // 系统会在点击结束时取消高亮，稍后再设置
+        DispatchQueue.main.async { button.highlight(panel.isOpen) }
+    }
+
+    private func showMenu(from button: NSStatusBarButton) {
+        let menu = NSMenu()
+        menu.addItem(withTitle: "立即更新", action: #selector(refresh), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "设置…", action: #selector(openSettings), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "退出 Tiquota", action: #selector(NSApplication.terminate), keyEquivalent: "")
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.maxY + 6), in: button)
+    }
+
+    @objc private func refresh() { model.refresh() }
+    @objc private func openSettings() { showSettings() }
+
+    private func showSettings() {
+        if settingsWindow == nil {
+            let window = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(model: model)))
+            window.title = "Tiquota 设置"
+            window.styleMask = [.titled, .closable]
+            window.isReleasedWhenClosed = false
+            window.delegate = self
+            window.center()
+            settingsWindow = window
+        }
+        NSApp.activate()
+        settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        settingsWindow = nil
+    }
+
+    /// 没有菜单栏菜单的应用也需要它，否则设置窗口里 ⌘W、⌘C、⌘V 不起作用。
+    private static func mainMenu() -> NSMenu {
+        let menu = NSMenu()
+        func add(_ title: String, _ items: [(String, Selector, String)]) {
+            let submenu = NSMenu(title: title)
+            for (title, action, key) in items { submenu.addItem(withTitle: title, action: action, keyEquivalent: key) }
+            menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = submenu
+        }
+        add("Tiquota", [("退出 Tiquota", #selector(NSApplication.terminate), "q")])
+        add("编辑", [
+            ("剪切", #selector(NSText.cut), "x"), ("拷贝", #selector(NSText.copy(_:)), "c"),
+            ("粘贴", #selector(NSText.paste), "v"), ("全选", #selector(NSText.selectAll), "a"),
+        ])
+        add("窗口", [("关闭", #selector(NSWindow.performClose), "w")])
+        return menu
+    }
+}

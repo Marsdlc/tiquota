@@ -29,7 +29,7 @@ enum ReconcileCommand {
     static func run(providers: [ProviderDescriptor]) async throws {
         guard let claude = providers.first(where: { $0.id == .claude }), let logs = claude.logs else { return }
         let store = try await UsageCommand.ingest(providers: [claude])
-        let catalog = await DataDirectory.pricing().catalog
+        let catalog = await AppPaths.pricingUpdater().catalog
         let official = try readCostStates(in: logs.roots)
 
         var priceErrors: [Double] = []

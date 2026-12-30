@@ -1,0 +1,319 @@
+import Foundation
+import TiquotaCore
+
+/// 面板和菜单栏要显示的内容。只有数据和文字规则，不涉及界面，方便测试。
+struct PanelContent: Equatable {
+    enum Level: Int, Comparable {
+        case normal, warning, critical
+
+        init(percent: Double) { self = percent >= 90 ? .critical : percent >= 75 ? .warning : .normal }
+        static func < (a: Level, b: Level) -> Bool { a.rawValue < b.rawValue }
+    }
+
+    struct Cell: Equatable {
+        /// nil 表示未知
+        let percent: Double?
+        /// 重置倒计时；窗口不是标准的 5 小时或每周时，带上窗口名称
+        let note: String
+        let help: String
+        var level: Level { percent.map(Level.init(percent:)) ?? .normal }
+
+        var badge: String? {
+            switch level {
+            case .normal: nil
+            case .warning: "接近上限"
+            case .critical: percent.map { $0 >= 100 } == true ? "已用完" : "即将用完"
+            }
+        }
+    }
+
+    /// 一行额度：左边是当天内重置的窗口，右边是更长的窗口。
+    struct Row: Equatable, Identifiable {
+        let id: String
+        let provider: ProviderID
+        /// 需要区分时才有，例如 `Antigravity · Gemini` 中的 `Antigravity`
+        let prefix: String?
+        let title: String
+        var short: Cell?
+        var long: Cell?
+        /// 旧数据的采集时间，例如“12 分钟前”
+        var staleNote: String?
+        var help: String
+        var maximum: Double? { [short?.percent, long?.percent].compactMap { $0 }.max() }
+    }
+
+    /// 没有额度可以显示时的说明。
+    struct Notice: Equatable, Identifiable {
+        let provider: ProviderID
+        let title: String
+        let text: String
+        /// 需要用户到设置里指定路径
+        let opensSettings: Bool
+        var id: String { provider.rawValue }
+    }
+
+    enum Item: Equatable, Identifiable {
+        case row(Row), notice(Notice)
+        var id: String {
+            switch self {
+            case .row(let row): "row-" + row.id
+            case .notice(let notice): "notice-" + notice.id
+            }
+        }
+    }
+
+    struct Session: Equatable, Identifiable {
+        let id: LiveSession.ID
+        let project: String
+        let status: String
+        let rate: String?
+        let isDimmed: Bool
+        let help: String
+    }
+
+    static let maximumSessions = 4
+
+    var items: [Item] = []
+    var sessions: [Session] = []
+    var hiddenSessions = 0
+    var cost = "—"
+    var costHelp = ""
+    var updateNote = ""
+    var isRefreshing = false
+
+    var showsColumnTitles: Bool { items.contains { if case .row = $0 { true } else { false } } }
+}
+
+/// 菜单栏项的内容。
+struct MenuBarContent: Equatable {
+    /// 最紧张的额度，例如 `78%`
+    var percent: String?
+    /// 图标里两条进度的长度，0–1
+    var bars: [Double] = [0, 0]
+    var rate: String?
+    var isRateActive = false
+}
+
+/// 生成显示内容所需的全部数据。
+struct DisplayInput {
+    var providers: [(id: ProviderID, name: String, command: String)] = []
+    var states: [ProviderID: QuotaState] = [:]
+    var live = LiveSnapshot.empty
+    var todayCost: UsageSummary?
+    var problem: String?
+    var settings = AppSettings()
+    var now = Date()
+
+    private var enabled: [(id: ProviderID, name: String, command: String)] {
+        providers.filter { !settings.disabledProviders.contains($0.id) }
+    }
+
+    // MARK: - 菜单栏
+
+    func menuBar() -> MenuBarContent {
+        var content = MenuBarContent()
+        let rows = enabled.flatMap { provider in
+            states[provider.id]?.snapshot.map { self.rows($0, provider: provider, state: states[provider.id]!) } ?? []
+        }
+        if let tightest = rows.filter({ $0.maximum != nil }).max(by: { $0.maximum! < $1.maximum! }) {
+            content.percent = DisplayText.percent(tightest.maximum)
+            content.bars = [tightest.short, tightest.long].map { ($0?.percent ?? 0) / 100 }
+        }
+        if settings.showsRateInMenuBar, let rate = live.rate {
+            content.rate = DisplayText.rate(rate, unit: settings.rateUnit)
+            content.isRateActive = rate.isActive
+        }
+        return content
+    }
+
+    // MARK: - 面板
+
+    func panel() -> PanelContent {
+        var content = PanelContent()
+        for provider in enabled {
+            guard let state = states[provider.id] else { continue }
+            if let snapshot = state.snapshot {
+                content.items += rows(snapshot, provider: provider, state: state).map(PanelContent.Item.row)
+            } else {
+                content.items.append(.notice(notice(for: state, provider: provider)))
+            }
+        }
+
+        let names = Dictionary(uniqueKeysWithValues: enabled.map { ($0.id, $0.name) })
+        let sessions = live.sessions.filter { names[$0.id.provider] != nil }
+        content.sessions = sessions.prefix(PanelContent.maximumSessions).map { session($0, name: names[$0.id.provider]!) }
+        content.hiddenSessions = max(0, sessions.count - PanelContent.maximumSessions)
+
+        if let problem {
+            content.cost = "—"
+            content.costHelp = problem
+        } else {
+            content.cost = DisplayText.money(todayCost?.usd ?? 0)
+            content.costHelp = "按 API 价格折算，不是订阅的实际扣费"
+            if let count = todayCost?.unpricedRequests, count > 0 { content.costHelp += "\n另有 \(count) 次请求未定价，没有计入" }
+        }
+
+        let active = enabled.compactMap { states[$0.id] }
+        content.isRefreshing = active.contains(where: \.isRefreshing)
+        let failures = active.filter { $0.error != nil }.count
+        content.updateNote = if content.isRefreshing {
+            "正在更新"
+        } else if failures > 0 {
+            failures == active.count ? "更新失败" : "部分更新失败"
+        } else if let latest = active.compactMap(\.lastAttemptAt).max() {
+            DisplayText.ago(latest, now: now) + "更新"
+        } else {
+            ""
+        }
+        return content
+    }
+
+    private func rows(
+        _ snapshot: QuotaSnapshot, provider: (id: ProviderID, name: String, command: String), state: QuotaState
+    ) -> [PanelContent.Row] {
+        var groups: [String?] = []
+        for window in snapshot.windows where !groups.contains(window.group) { groups.append(window.group) }
+        let stale = staleNote(state)
+
+        var result: [PanelContent.Row] = []
+        for group in groups {
+            let windows = snapshot.windows.filter { $0.group == group }
+            let short = windows.filter { ($0.duration ?? .infinity) < 86_400 }
+            let long = windows.filter { ($0.duration ?? .infinity) >= 86_400 }
+            for index in 0..<max(short.count, long.count) {
+                let left = index < short.count ? short[index] : nil
+                let right = index < long.count ? long[index] : nil
+                // 第二行起是附加窗口，例如“每周 · Sonnet”，用后半部分作标题
+                let extra = index == 0 ? nil : (left ?? right)?.label.components(separatedBy: " · ").last
+                let title = extra ?? group.map(DisplayText.groupName) ?? provider.name
+                result.append(PanelContent.Row(
+                    id: "\(provider.id)-\(group ?? "")-\(index)", provider: provider.id,
+                    prefix: title == provider.name ? nil : provider.name, title: title,
+                    short: left.map { cell($0, standard: 5 * 3600) }, long: right.map { cell($0, standard: 7 * 86_400) },
+                    staleNote: result.isEmpty ? stale : nil, help: help(state)))
+            }
+        }
+        return result
+    }
+
+    private func cell(_ window: QuotaWindow, standard: TimeInterval) -> PanelContent.Cell {
+        let countdown = window.resetsAt.map { DisplayText.countdown(to: $0, now: now) } ?? ""
+        // 附加窗口的名称已经写在标题里，这里只留“·”之前的部分
+        let name = window.label.components(separatedBy: " · ")[0]
+        let note = window.duration == standard ? countdown : [name, countdown].filter { !$0.isEmpty }.joined(separator: " · ")
+        let help = window.resetsAt.map { "\(name)额度，\($0.formatted(DisplayText.dateStyle)) 重置" } ?? "\(name)额度"
+        return PanelContent.Cell(percent: window.usedPercent, note: note, help: help)
+    }
+
+    /// 查询失败，或者数据明显比刷新间隔旧，都要标出采集时间。
+    /// Claude 断网时返回缓存而不报错，只能靠采集时间发现。
+    private func staleNote(_ state: QuotaState) -> String? {
+        guard let snapshot = state.snapshot else { return nil }
+        guard let capturedAt = snapshot.capturedAt else { return "采集时间未知" }
+        let interval = settings.refresh.interval(for: state.provider).seconds
+        let limit = interval.map { max($0 * 2, 10 * 60) } ?? 30 * 60
+        guard state.error != nil || now.timeIntervalSince(capturedAt) > limit else { return nil }
+        return DisplayText.ago(capturedAt, now: now)
+    }
+
+    private func help(_ state: QuotaState) -> String {
+        var lines: [String] = []
+        if let captured = state.snapshot?.capturedAt { lines.append("数据采集于 \(captured.formatted(DisplayText.dateStyle))") }
+        if let error = state.error { lines.append("上次更新失败：\(error.localizedDescription)") }
+        return lines.joined(separator: "\n")
+    }
+
+    private func notice(
+        for state: QuotaState, provider: (id: ProviderID, name: String, command: String)
+    ) -> PanelContent.Notice {
+        var opensSettings = false
+        let text: String
+        switch state.error {
+        case nil: text = state.lastAttemptAt == nil ? "正在查询…" : "没有数据"
+        case .executableNotFound(let command):
+            text = "未找到 \(command) 命令"
+            opensSettings = true
+        case let error?: text = error.localizedDescription
+        }
+        return PanelContent.Notice(provider: provider.id, title: provider.name, text: text, opensSettings: opensSettings)
+    }
+
+    private func session(_ session: LiveSession, name: String) -> PanelContent.Session {
+        let elapsed = DisplayText.elapsed(since: session.since, now: now)
+        let status = switch session.phase {
+        case .generating: "生成中 \(elapsed)"
+        case .runningTool: "执行工具 \(elapsed)"
+        case .idle: "空闲"
+        }
+        let project = session.projectPath.map { URL(filePath: $0).lastPathComponent } ?? "未知项目"
+        return PanelContent.Session(
+            id: session.id, project: project, status: status,
+            rate: session.rate.map { DisplayText.rate($0, unit: settings.rateUnit) },
+            isDimmed: session.phase == .idle || session.rate?.isActive == false,
+            help: [name, session.model, session.projectPath].compactMap { $0 }.joined(separator: "\n"))
+    }
+}
+
+/// 数字和时间的文字格式。
+enum DisplayText {
+    static let dateStyle = Date.FormatStyle(locale: Locale(identifier: "zh_CN"))
+        .month(.defaultDigits).day().hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)
+
+    static func percent(_ value: Double?) -> String {
+        guard let value else { return "—" }
+        // 不能四舍五入成 100%，也不能把很小的用量显示成 0%
+        if value > 0, value < 1 { return "<1%" }
+        return "\(Int(value))%"
+    }
+
+    static func countdown(to date: Date, now: Date) -> String {
+        let seconds = date.timeIntervalSince(now)
+        if seconds <= 0 { return "已重置" }
+        let minutes = Int(seconds / 60)
+        switch minutes {
+        case 0: return "不到 1 分钟"
+        case ..<60: return "\(minutes) 分后"
+        case ..<1440:
+            let rest = minutes % 60
+            return "\(minutes / 60) 小时" + (rest > 0 ? " \(rest) 分后" : "后")
+        default: return "\(minutes / 1440) 天后"
+        }
+    }
+
+    static func ago(_ date: Date, now: Date) -> String {
+        let minutes = Int(max(0, now.timeIntervalSince(date)) / 60)
+        switch minutes {
+        case 0: return "刚刚"
+        case ..<60: return "\(minutes) 分钟前"
+        case ..<1440: return "\(minutes / 60) 小时前"
+        default: return "\(minutes / 1440) 天前"
+        }
+    }
+
+    static func elapsed(since date: Date, now: Date) -> String {
+        let seconds = Int(max(0, now.timeIntervalSince(date)))
+        return seconds < 60 ? "\(seconds) 秒" : "\(seconds / 60) 分 \(seconds % 60) 秒"
+    }
+
+    static func money(_ usd: Double) -> String {
+        "$" + usd.formatted(.number.locale(Locale(identifier: "en_US")).precision(.fractionLength(2)))
+    }
+
+    static func rate(_ rate: LiveRate, unit: RateUnit) -> String {
+        switch unit {
+        case .perSecond:
+            let value = rate.outputPerSecond
+            return (value < 10 ? String(format: "%.1f", value) : "\(Int(value.rounded()))") + " tok/s"
+        case .perMinute:
+            let value = rate.tokensPerMinute
+            let text = value >= 1e6 ? String(format: "%.1fM", value / 1e6)
+                : value >= 1e4 ? String(format: "%.0fK", value / 1e3) : "\(Int(value.rounded()))"
+            return text + " tok/min"
+        }
+    }
+
+    /// `Claude and GPT models` → `Claude/GPT`
+    static func groupName(_ name: String) -> String {
+        name.replacing(/\ models$/.ignoresCase(), with: "").replacing(" and ", with: "/")
+    }
+}
