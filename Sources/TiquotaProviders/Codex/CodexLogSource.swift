@@ -10,7 +10,7 @@ import TiquotaCore
 /// 旧会话用新版本继续时，同一个文件里前半段只有旧格式，所以不能按文件区分，要逐条判断。
 public struct CodexLogSource: SessionLogSource {
     public let provider = ProviderID.codex
-    public let parserVersion = 3
+    public let parserVersion = 4
     public let priceVendors = ["openai"]
     public let roots: [URL]
 
@@ -205,10 +205,11 @@ public struct CodexLogSource: SessionLogSource {
                     phase.enter(.runningTool, at: header.timestamp)
                 case let type where type.hasSuffix("_output"):
                     // 工具全部返回后开始新一轮请求
-                    guard !state.isTurnEnded else { return }
+                    guard !state.isTurnEnded, let call = decode(ToolCall.self, line) else { return }
+                    // 有编号但配不上的是迟到或重复的结果，忽略；没有编号的是回合开始时注入的内容
+                    if let id = call.call_id, state.pendingCalls.remove(id) == nil { return }
+                    guard state.pendingCalls.isEmpty else { return }
                     state.requestAt = header.timestamp ?? state.requestAt
-                    guard let id = decode(ToolCall.self, line)?.call_id,
-                          state.pendingCalls.remove(id) != nil, state.pendingCalls.isEmpty else { return }
                     phase.enter(.generating, at: header.timestamp)
                 case "task_complete", "turn_aborted":
                     state.pendingCalls = []

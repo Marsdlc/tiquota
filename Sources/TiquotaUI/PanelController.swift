@@ -10,7 +10,7 @@ final class PanelController {
     private let model: AppModel
     private let onSettings: () -> Void
     private var panel: NSPanel?
-    private var monitor: Any?
+    private var monitors: [Any] = []
     /// 面板右上角附近的定位点，内容高度变化时保持顶部不动
     private var anchor = NSPoint.zero
     private var visibleFrame = NSRect.zero
@@ -50,16 +50,28 @@ final class PanelController {
         resize(to: NSHostingView(rootView: PanelView(content: model.displayInput(now: Date()).panel())).fittingSize)
         panel.makeKeyAndOrderFront(nil)
 
-        // 点击其他地方时关闭。点击菜单栏项自身由按钮处理
-        monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            Task { @MainActor in self?.close() }
-        }
+        // 点击其他地方时关闭：全局监听收不到本应用窗口的点击，例如设置窗口，要另外监听。
+        // 点击菜单栏项自身由按钮处理
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown]
+        monitors = [
+            NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in
+                Task { @MainActor in self?.close() }
+            },
+            NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak self, weak button] event in
+                MainActor.assumeIsolated {
+                    if let self, let clicked = event.window, clicked !== self.panel, clicked !== button?.window {
+                        self.close()
+                    }
+                }
+                return event
+            },
+        ].compactMap { $0 }
     }
 
     func close() {
         guard let panel else { return }
-        if let monitor { NSEvent.removeMonitor(monitor) }
-        monitor = nil
+        monitors.forEach(NSEvent.removeMonitor)
+        monitors = []
         self.panel = nil
         panel.orderOut(nil)
         panel.contentView = nil
@@ -70,7 +82,9 @@ final class PanelController {
         guard let panel, size.height > 0 else { return }
         let width = PanelView.width
         let x = min(max(anchor.x - width / 2, visibleFrame.minX + 8), visibleFrame.maxX - width - 8)
-        let frame = NSRect(x: x, y: anchor.y - size.height, width: width, height: size.height)
+        // 小屏幕放不下时限制高度，内容改为滚动
+        let height = min(size.height, anchor.y - visibleFrame.minY - 8)
+        let frame = NSRect(x: x, y: anchor.y - height, width: width, height: height)
         if panel.frame != frame { panel.setFrame(frame, display: true) }
     }
 
@@ -120,10 +134,13 @@ private struct PanelRoot: View {
         // 有会话在活动时每秒更新计时，否则只需要更新倒计时
         let isActive = model.live.sessions.contains { $0.phase != .idle }
         TimelineView(.periodic(from: .now, by: isActive ? 1 : 15)) { context in
-            PanelView(
-                content: model.displayInput(now: max(context.date, Date())).panel(),
-                onRefresh: model.refresh, onSettings: onSettings)
-                .onGeometryChange(for: CGSize.self) { $0.size } action: { onResize($0) }
+            ScrollView(.vertical) {
+                PanelView(
+                    content: model.displayInput(now: max(context.date, Date())).panel(),
+                    onRefresh: model.refresh, onSettings: onSettings)
+                    .onGeometryChange(for: CGSize.self) { $0.size } action: { onResize($0) }
+            }
+            .scrollBounceBehavior(.basedOnSize)
         }
         .frame(maxHeight: .infinity, alignment: .top)
     }

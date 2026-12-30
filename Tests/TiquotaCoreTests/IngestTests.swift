@@ -114,6 +114,34 @@ private func withDirectory(_ body: (URL) async throws -> Void) async throws {
         }
     }
 
+    @Test func 去重键变化时保留历史成本() async throws {
+        try await withDirectory { directory in
+            let store = try UsageStore(url: directory.appending(path: "db"))
+            try await commit(store, "/a", [event("旧键1", at: 1), event("旧键2", output: 20, at: 2)], usd: 99)
+            // 新规则换了键；第二条的 token 也变了，应按新价格计算
+            try await commit(store, "/a", [event("新键1", at: 1), event("新键2", output: 30, at: 2)], usd: 1, replacing: true)
+            let row = try #require(try await store.summarize(by: .provider).first)
+            #expect(row.requests == 2 && row.usd == 100)
+        }
+    }
+
+    @Test func 额度历史只在变化时写入并按期清理() async throws {
+        try await withDirectory { directory in
+            let store = try UsageStore(url: directory.appending(path: "db"))
+            func save(_ percent: Double?, at offset: TimeInterval) async throws {
+                try await store.saveQuota(QuotaSnapshot(provider: sample, windows: [
+                    QuotaWindow(id: "w", label: "5 小时", usedPercent: percent, resetsAt: start + 9000, duration: 18_000),
+                ], capturedAt: start + offset))
+            }
+            for (percent, offset) in [(10, 0), (10, 60), (12, 120), (nil, 180), (12, 240), (0, 300)] as [(Double?, Double)] {
+                try await save(percent, at: offset)
+            }
+            #expect(try await store.quotaHistory(provider: sample, window: "w").map(\.percent) == [10, 12, 0])
+            try await save(5, at: 91 * 86_400)
+            #expect(try await store.quotaHistory(provider: sample, window: "w").map(\.percent) == [5])
+        }
+    }
+
     @Test func 重新解析时以新的起止时间为准() async throws {
         try await withDirectory { directory in
             let store = try UsageStore(url: directory.appending(path: "db"))
@@ -172,7 +200,8 @@ private func withDirectory(_ body: (URL) async throws -> Void) async throws {
             let store = try UsageStore(url: url)
             try await commit(store, "/a", [event("1")])
             // 还原成第一版的结构
-            try SQLiteDatabase(path: url.path).execute("ALTER TABLE log_file DROP COLUMN fingerprint; PRAGMA user_version = 1")
+            try SQLiteDatabase(path: url.path).execute(
+                "ALTER TABLE log_file DROP COLUMN fingerprint; DROP TABLE quota_sample; PRAGMA user_version = 1")
             let upgraded = try UsageStore(url: url)
             #expect(try await upgraded.fileRecords()["/a"]?.fingerprint == Data())
             #expect(try await upgraded.summarize(by: .provider)[0].usd == 1)
@@ -316,8 +345,11 @@ private struct TextSource: SessionLogSource {
             let store = try UsageStore(url: directory.appending(path: "db.sqlite"))
             let ingestor = LogIngestor(sources: [TextSource(roots: [directory])], store: store, catalog: catalog)
             #expect(try await ingestor.scan().failedFiles.count == 1)
+            // 问题没有解决之前，后续扫描也要继续报告
+            #expect(await ingestor.unreadableFiles.count == 1)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
             #expect(try await ingestor.scan().events == 1)
+            #expect(await ingestor.unreadableFiles.isEmpty)
         }
     }
 

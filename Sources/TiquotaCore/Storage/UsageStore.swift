@@ -63,7 +63,9 @@ public struct UsageSummary: Sendable, Equatable {
 ///
 /// 只保存 token 数、时间、模型、会话 ID 和项目路径，不保存提示词、回复、工具参数和账号信息。
 public actor UsageStore {
-    static let schemaVersion = 2
+    static let schemaVersion = 3
+    /// 额度历史保留的时间
+    static let quotaHistoryDuration: TimeInterval = 90 * 86_400
 
     private let database: SQLiteDatabase
 
@@ -137,6 +139,18 @@ public actor UsageStore {
                 // 默认值为空，与任何内容都不匹配，已有文件会重新解析一次
                 try database.execute("ALTER TABLE log_file ADD COLUMN fingerprint BLOB NOT NULL DEFAULT x''")
             }
+            if version < 3 {
+                try database.execute("""
+                    CREATE TABLE quota_sample (
+                        provider TEXT NOT NULL,
+                        window TEXT NOT NULL,
+                        captured_at REAL NOT NULL,
+                        used_percent REAL NOT NULL,
+                        resets_at REAL,
+                        PRIMARY KEY (provider, window, captured_at)
+                    ) WITHOUT ROWID;
+                    """)
+            }
             try database.execute("PRAGMA user_version = \(schemaVersion)")
         }
     }
@@ -175,15 +189,62 @@ public actor UsageStore {
                     .integer(record.cursor.offset), .blob(record.cursor.state),
                     .blob(record.fingerprint),
                 ]) { $0.int(0) }[0]
-            let old = replacing
-                ? try database.query("SELECT key FROM usage_event WHERE file_id = ?", [.integer(id)]) { $0.text(0) } : []
-            for event in events { try insert(event, fileID: id, replacing: replacing) }
-            // 先合并再删除不再产生的记录，没有变化的事件才能保留原来的成本
-            for key in Set(old).subtracting(events.map(\.event.key)) {
+            let old = replacing ? try oldEvents(fileID: id) : []
+            let keys = Set(events.map(\.event.key))
+            // 先合并再删除不再产生的记录，没有变化的事件才能保留原来的成本。
+            // 新规则可能只改了去重键，这时按内容找到原来的记录
+            let removed = old.filter { !keys.contains($0.key) }
+            let costs = Dictionary(removed.map { ($0.content, $0) }, uniquingKeysWith: { first, _ in first })
+            for event in events {
+                if let same = costs[Self.content(of: event.event)] {
+                    try insert(PricedEvent(
+                        event: event.event, usd: same.usd ?? event.usd,
+                        priceRevision: same.usd == nil ? event.priceRevision : same.priceRevision
+                    ), fileID: id, replacing: true)
+                } else {
+                    try insert(event, fileID: id, replacing: replacing)
+                }
+            }
+            for key in removed.map(\.key) {
                 try database.run(
                     "DELETE FROM usage_event WHERE provider = ? AND key = ?", [.text(record.provider.rawValue), .text(key)])
             }
         }
+    }
+
+    private struct OldEvent {
+        let key: String
+        let content: String
+        let usd: Double?
+        let priceRevision: String?
+    }
+
+    private func oldEvents(fileID: Int64) throws -> [OldEvent] {
+        try database.query("""
+            SELECT key, session_id, ended_at, model, price_tags,
+                input, cache_read, cache_write, cache_write_1h, output, reasoning, cost_usd, price_rev
+            FROM usage_event WHERE file_id = ?
+            """, [.integer(fileID)]) { row in
+            OldEvent(
+                key: row.text(0),
+                content: Self.content(
+                    session: row.text(1), endedAt: row.double(2), model: row.text(3), tags: row.text(4),
+                    tokens: Self.tokens(row, from: 5)),
+                usd: row.isNull(11) ? nil : row.double(11), priceRevision: row.optionalText(12))
+        }
+    }
+
+    /// 决定成本的全部内容，加上会话和时间，足以认出同一条响应。
+    private static func content(of event: UsageEvent) -> String {
+        content(
+            session: event.sessionID, endedAt: event.endedAt.timeIntervalSince1970, model: event.model,
+            tags: event.priceTags.joined(separator: ","), tokens: event.tokens)
+    }
+
+    private static func content(
+        session: String, endedAt: Double, model: String, tags: String, tokens: TokenCounts
+    ) -> String {
+        "\(session)|\(Int((endedAt * 1000).rounded()))|\(model)|\(tags)|\(tokens)"
     }
 
     /// 键相同时的处理：
@@ -236,6 +297,33 @@ public actor UsageStore {
             .integer(Int64(tokens.output)), .integer(Int64(tokens.reasoning)),
             .text(event.priceTags.joined(separator: ",")), .optional(priced.usd), .optional(priced.priceRevision),
         ])
+    }
+
+    /// 保存额度历史，用来分析消耗速度。只在数值变化时写入。
+    public func saveQuota(_ snapshot: QuotaSnapshot) throws {
+        guard let capturedAt = snapshot.capturedAt?.timeIntervalSince1970 else { return }
+        try database.transaction {
+            for window in snapshot.windows {
+                guard let percent = window.usedPercent else { continue }
+                let latest = try database.query("""
+                    SELECT used_percent, captured_at FROM quota_sample
+                    WHERE provider = ? AND window = ? ORDER BY captured_at DESC LIMIT 1
+                    """, [.text(snapshot.provider.rawValue), .text(window.id)]) { ($0.double(0), $0.double(1)) }.first
+                if let latest, latest.0 == percent || latest.1 >= capturedAt { continue }
+                try database.run("INSERT INTO quota_sample VALUES (?, ?, ?, ?, ?)", [
+                    .text(snapshot.provider.rawValue), .text(window.id), .real(capturedAt), .real(percent),
+                    .optional(window.resetsAt?.timeIntervalSince1970),
+                ])
+            }
+            try database.run(
+                "DELETE FROM quota_sample WHERE captured_at < ?", [.real(capturedAt - Self.quotaHistoryDuration)])
+        }
+    }
+
+    public func quotaHistory(provider: ProviderID, window: String) throws -> [(capturedAt: Date, percent: Double)] {
+        try database.query("""
+            SELECT captured_at, used_percent FROM quota_sample WHERE provider = ? AND window = ? ORDER BY captured_at
+            """, [.text(provider.rawValue), .text(window)]) { (Date(timeIntervalSince1970: $0.double(0)), $0.double(1)) }
     }
 
     /// 源日志已删除时，只删除读取记录，保留统计数据。

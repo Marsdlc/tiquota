@@ -15,6 +15,8 @@ public actor QuotaScheduler {
     private var subscribers: [UUID: AsyncStream<QuotaState>.Continuation] = [:]
     private var isRunning = false
     private var disabled: Set<ProviderID> = []
+    /// 配置已经变化，进行中的查询结果作废
+    private var outdated: Set<ProviderID> = []
 
     /// - Parameter stagger: 启动和唤醒时，相邻两家之间错开的秒数
     public init(
@@ -80,11 +82,15 @@ public actor QuotaScheduler {
         for id in order where inFlight[id] == nil { schedule(id) }
     }
 
-    /// 停用的工具不再查询，已有的数据保留。重新启用后立即补查。
+    /// 停用的工具不再查询，已有的数据保留。
     public func setDisabled(_ providers: Set<ProviderID>) {
-        guard providers != disabled else { return }
+        let enabled = disabled.subtracting(providers)
         disabled = providers
         for id in order where inFlight[id] == nil { schedule(id) }
+        // 重新启用后立即查询。手动模式没有定时安排，不主动查会一直没有数据
+        for id in order where enabled.contains(id) && isRunning {
+            Task { await self.refresh(id) }
+        }
     }
 
     private func schedule(_ id: ProviderID, extraDelay: TimeInterval = 0) {
@@ -122,6 +128,16 @@ public actor QuotaScheduler {
         await query(id, resetBackoff: true)
     }
 
+    /// 配置变化后重新查询，例如换了可执行文件。进行中的查询用的是旧配置，不采用它的结果。
+    @discardableResult
+    public func refreshAfterChange(_ id: ProviderID) async -> QuotaState? {
+        while let running = inFlight[id] {
+            outdated.insert(id)
+            _ = await running.value
+        }
+        return await query(id, resetBackoff: true)
+    }
+
     public func refreshAll() async {
         await withTaskGroup(of: Void.self) { group in
             for id in order where !disabled.contains(id) {
@@ -133,6 +149,8 @@ public actor QuotaScheduler {
     @discardableResult
     private func query(_ id: ProviderID, resetBackoff: Bool) async -> QuotaState? {
         guard let source = sources[id], var state = states[id] else { return nil }
+        // 所有查询都经过这里，排队中的定时任务也不会绕过停用状态
+        guard !disabled.contains(id) else { return state }
         if let running = inFlight[id] {
             // 合并到进行中的查询时，手动刷新同样要重置退避
             if resetBackoff { states[id]?.consecutiveFailures = 0 }
@@ -142,6 +160,7 @@ public actor QuotaScheduler {
         timers.removeValue(forKey: id)?.cancel()
         if resetBackoff { state.consecutiveFailures = 0 }
         state.isRefreshing = true
+        state.lastStartedAt = now()
         state.nextRefreshAt = nil
         publish(state)
 
@@ -163,6 +182,10 @@ public actor QuotaScheduler {
         var state = states[id] ?? QuotaState(provider: id)
         inFlight[id] = nil
         state.isRefreshing = false
+        if outdated.remove(id) != nil {
+            publish(state)
+            return state
+        }
         state.lastAttemptAt = now()
         switch result {
         case .success(let snapshot):

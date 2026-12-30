@@ -94,6 +94,28 @@ private func notices(_ content: PanelContent) -> [PanelContent.Notice] {
         #expect(input.menuBar() == MenuBarContent())
     }
 
+    @Test func 速率过期后显示生成时长() {
+        var input = sampleInput()
+        func live(_ active: Bool, _ phases: [(SessionPhase, Double)]) -> MenuBarContent {
+            input.live = LiveSnapshot(
+                rate: LiveRate(outputPerSecond: 84, tokensPerMinute: 1, isActive: active),
+                sessions: phases.enumerated().map { index, item in
+                    LiveSession(
+                        id: .init(provider: .claude, sessionID: "\(index)"), projectPath: nil, model: nil,
+                        phase: item.0, since: now - item.1, rate: nil)
+                })
+            return input.menuBar()
+        }
+        #expect(live(true, [(.generating, 5)]).rate == "84 tok/s")
+        let counting = live(false, [(.generating, 23), (.generating, 75), (.runningTool, 200)])
+        #expect(counting.rate == "生成中 1 分 15 秒" && counting.isRateActive && counting.isCounting)
+        // 执行工具时没有新的速率，保留上一次的并变灰
+        let tool = live(false, [(.runningTool, 3)])
+        #expect(tool.rate == "84 tok/s" && !tool.isRateActive && !tool.isCounting)
+        // 都停下后不再挂着旧数字
+        #expect(live(false, [(.idle, 3)]).rate == nil)
+    }
+
     @Test(arguments: [(74.9, nil), (75, "接近上限"), (89.9, "接近上限"), (90, "即将用完"), (99.9, "即将用完"), (100, "已用完")] as [(Double, String?)])
     func 提醒等级(percent: Double, badge: String?) {
         var input = sampleInput()
@@ -106,6 +128,35 @@ private func notices(_ content: PanelContent) -> [PanelContent.Notice] {
         #expect(DisplayText.percent(0) == "0%")
         #expect(DisplayText.percent(0.4) == "<1%")
         #expect(DisplayText.percent(99.9) == "99%")
+    }
+
+    @Test func 已过重置时间的额度不再显示旧百分比() {
+        var input = sampleInput()
+        input.states[.codex] = state(.codex, [
+            window("a", "5 小时", 100, resets: -10), window("b", "每周", 31, resets: 86_400, duration: week),
+        ], error: .network)
+        let row = rows(input.panel())[1]
+        #expect(row.short?.percent == nil && row.short?.badge == nil && row.short?.note == "已重置，待更新")
+        #expect(row.long?.percent == 31)
+        #expect(input.menuBar().percent == "31%")
+        // 菜单栏要在最近的重置时刻更新
+        #expect(sampleInput().nextReset == now + 570)
+        #expect(input.nextReset == now + 9_990)
+    }
+
+    @Test func 旧数据的每一行都标记() {
+        var input = sampleInput()
+        input.states[.antigravity]?.error = .network
+        let result = rows(input.panel()).filter { $0.provider == .antigravity }
+        #expect(result.map(\.isStale) == [true, true])
+        #expect(result.map(\.staleNote) == ["1 分钟前", nil])
+    }
+
+    @Test func 日志读取不完整时提示() {
+        var input = sampleInput()
+        #expect(input.panel().costWarning == nil)
+        input.unreadableFiles = 2
+        #expect(input.panel().costWarning == "有 2 个日志文件无法读取，统计不完整")
     }
 
     @Test func 旧数据标出采集时间() {
@@ -127,8 +178,11 @@ private func notices(_ content: PanelContent) -> [PanelContent.Notice] {
 
     @Test func 没有数据时说明原因() {
         var input = sampleInput()
+        var querying = QuotaState(provider: .claude)
+        #expect({ input.states = [.claude: querying]; return notices(input.panel()).map(\.text) }() == ["尚未查询"])
+        querying.isRefreshing = true
         input.states = [
-            .claude: QuotaState(provider: .claude),
+            .claude: querying,
             .codex: state(.codex, nil, error: .notLoggedIn(hint: "请在终端运行 codex login")),
             .antigravity: state(.antigravity, nil, error: .executableNotFound("agy")),
         ]
@@ -137,7 +191,9 @@ private func notices(_ content: PanelContent) -> [PanelContent.Notice] {
         #expect(notices(content).map(\.text) == ["正在查询…", "未登录，请在终端运行 codex login", "未找到 agy 命令"])
         #expect(notices(content).map(\.opensSettings) == [false, false, true])
         #expect(!content.showsColumnTitles && content.sessions.isEmpty)
-        #expect(content.updateNote == "部分更新失败")
+        #expect(content.updateNote == "正在更新")
+        input.states[.claude]?.isRefreshing = false
+        #expect(input.panel().updateNote == "部分更新失败")
     }
 
     @Test func 附加窗口单独成行() {
@@ -229,6 +285,18 @@ private func notices(_ content: PanelContent) -> [PanelContent.Notice] {
         content.cost = "$41.51"
         let size = try render(content, "normal")
         #expect(size.width == 320 && (330...430).contains(size.height))
+
+        // 名称较长又有提醒时，提醒另起一行，不能盖住名称
+        var warnings = sampleInput()
+        warnings.states[.antigravity] = state(.antigravity, [
+            window("g5", "5 小时", 80, group: "Gemini Models"),
+            window("gw", "每周", 95, duration: week, group: "Gemini Models"),
+            window("c5", "5 小时", 5, group: "Claude and GPT models"),
+            window("cw", "每周", 76, duration: week, group: "Claude and GPT models"),
+        ], captured: -720, error: .network)
+        #expect(try render(warnings.panel(), "warnings").height > size.height)
+        let titles = rows(warnings.panel())
+        #expect(titles.map(PanelView.badgesFitBesideTitle) == [true, true, false, true])
 
         var input = sampleInput()
         input.states[.claude] = state(.claude, [

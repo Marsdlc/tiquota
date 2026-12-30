@@ -36,7 +36,9 @@ struct PanelContent: Equatable {
         let title: String
         var short: Cell?
         var long: Cell?
-        /// 旧数据的采集时间，例如“12 分钟前”
+        /// 数据已经过时，应变淡显示
+        var isStale = false
+        /// 采集时间，例如“12 分钟前”。同一家有多行时只在第一行显示
         var staleNote: String?
         var help: String
         var maximum: Double? { [short?.percent, long?.percent].compactMap { $0 }.max() }
@@ -78,6 +80,8 @@ struct PanelContent: Equatable {
     var hiddenSessions = 0
     var cost = "—"
     var costHelp = ""
+    /// 统计不完整时的说明
+    var costWarning: String?
     var updateNote = ""
     var isRefreshing = false
 
@@ -90,8 +94,12 @@ struct MenuBarContent: Equatable {
     var percent: String?
     /// 图标里两条进度的长度，0–1
     var bars: [Double] = [0, 0]
+    /// 速率，或者“生成中 23 秒”
     var rate: String?
+    /// false 时变灰，表示速率已经过期
     var isRateActive = false
+    /// 正在计时，需要每秒更新
+    var isCounting = false
 }
 
 /// 生成显示内容所需的全部数据。
@@ -101,11 +109,17 @@ struct DisplayInput {
     var live = LiveSnapshot.empty
     var todayCost: UsageSummary?
     var problem: String?
+    var unreadableFiles = 0
     var settings = AppSettings()
     var now = Date()
 
     private var enabled: [(id: ProviderID, name: String, command: String)] {
         providers.filter { !settings.disabledProviders.contains($0.id) }
+    }
+
+    /// 最近一次额度重置的时间。到时百分比就不再有效，需要更新显示。
+    var nextReset: Date? {
+        enabled.flatMap { states[$0.id]?.snapshot?.windows ?? [] }.compactMap(\.resetsAt).filter { $0 > now }.min()
     }
 
     // MARK: - 菜单栏
@@ -119,9 +133,16 @@ struct DisplayInput {
             content.percent = DisplayText.percent(tightest.maximum)
             content.bars = [tightest.short, tightest.long].map { ($0?.percent ?? 0) / 100 }
         }
-        if settings.showsRateInMenuBar, let rate = live.rate {
+        guard settings.showsRateInMenuBar else { return content }
+        // 速率只在响应完成时才有新值。过期后不再挂着旧数字，改为显示正在生成多久
+        let generating = live.sessions.filter { $0.phase == .generating }.map(\.since).min()
+        if let rate = live.rate, rate.isActive || (generating == nil && live.sessions.contains { $0.phase == .runningTool }) {
             content.rate = DisplayText.rate(rate, unit: settings.rateUnit)
             content.isRateActive = rate.isActive
+        } else if let generating {
+            content.rate = "生成中 " + DisplayText.elapsed(since: generating, now: now)
+            content.isRateActive = true
+            content.isCounting = true
         }
         return content
     }
@@ -152,6 +173,8 @@ struct DisplayInput {
             content.costHelp = "按 API 价格折算，不是订阅的实际扣费"
             if let count = todayCost?.unpricedRequests, count > 0 { content.costHelp += "\n另有 \(count) 次请求未定价，没有计入" }
         }
+
+        if unreadableFiles > 0 { content.costWarning = "有 \(unreadableFiles) 个日志文件无法读取，统计不完整" }
 
         let active = enabled.compactMap { states[$0.id] }
         content.isRefreshing = active.contains(where: \.isRefreshing)
@@ -190,19 +213,22 @@ struct DisplayInput {
                     id: "\(provider.id)-\(group ?? "")-\(index)", provider: provider.id,
                     prefix: title == provider.name ? nil : provider.name, title: title,
                     short: left.map { cell($0, standard: 5 * 3600) }, long: right.map { cell($0, standard: 7 * 86_400) },
-                    staleNote: result.isEmpty ? stale : nil, help: help(state)))
+                    isStale: stale != nil, staleNote: result.isEmpty ? stale : nil, help: help(state)))
             }
         }
         return result
     }
 
     private func cell(_ window: QuotaWindow, standard: TimeInterval) -> PanelContent.Cell {
-        let countdown = window.resetsAt.map { DisplayText.countdown(to: $0, now: now) } ?? ""
+        // 已经过了重置时间，手上的百分比属于上一个周期。新的用量还不知道，不能当成 0
+        let isExpired = window.resetsAt.map { $0 <= now } ?? false
+        let countdown = isExpired
+            ? "已重置，待更新" : window.resetsAt.map { DisplayText.countdown(to: $0, now: now) } ?? ""
         // 附加窗口的名称已经写在标题里，这里只留“·”之前的部分
         let name = window.label.components(separatedBy: " · ")[0]
         let note = window.duration == standard ? countdown : [name, countdown].filter { !$0.isEmpty }.joined(separator: " · ")
         let help = window.resetsAt.map { "\(name)额度，\($0.formatted(DisplayText.dateStyle)) 重置" } ?? "\(name)额度"
-        return PanelContent.Cell(percent: window.usedPercent, note: note, help: help)
+        return PanelContent.Cell(percent: isExpired ? nil : window.usedPercent, note: note, help: help)
     }
 
     /// 查询失败，或者数据明显比刷新间隔旧，都要标出采集时间。
@@ -229,7 +255,7 @@ struct DisplayInput {
         var opensSettings = false
         let text: String
         switch state.error {
-        case nil: text = state.lastAttemptAt == nil ? "正在查询…" : "没有数据"
+        case nil: text = state.isRefreshing ? "正在查询…" : state.lastAttemptAt == nil ? "尚未查询" : "没有数据"
         case .executableNotFound(let command):
             text = "未找到 \(command) 命令"
             opensSettings = true

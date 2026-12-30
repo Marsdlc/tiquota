@@ -219,6 +219,32 @@ private func eventually(_ condition: () async -> Bool, sourceLocation: SourceLoc
         await eventually { await source.calls == 2 }
     }
 
+    @Test func 停用的工具不能单独刷新且手动模式重新启用会查询() async {
+        let source = FakeSource([.success(snapshot())])
+        let scheduler = make([source], clock: FakeClock(), interval: .manual)
+        await scheduler.start()
+        await scheduler.setDisabled([sample])
+        #expect(await scheduler.refresh(sample)?.lastAttemptAt == nil)
+        #expect(await source.calls == 0)
+        await scheduler.setDisabled([])
+        await eventually { await source.calls == 1 }
+    }
+
+    @Test func 配置变化时不采用旧查询的结果() async {
+        let source = FakeSource([.failure(.network), .success(snapshot())], blockedCall: 1)
+        let scheduler = make([source], clock: FakeClock(), interval: .manual)
+        async let old = scheduler.refresh(sample)
+        await eventually { await source.calls == 1 }
+        async let new = scheduler.refreshAfterChange(sample)
+        try? await Task.sleep(for: .milliseconds(20))
+        await source.open()
+        #expect(await new?.snapshot != nil)
+        _ = await old
+        let state = await scheduler.allStates[0]
+        #expect(await source.calls == 2)
+        #expect(state.error == nil && state.consecutiveFailures == 0 && !state.isRefreshing)
+    }
+
     @Test func 停用后不再查询且重新启用时补查() async {
         let clock = FakeClock()
         let sources = [FakeSource([.success(snapshot())]), FakeSource([.success(snapshot())])]
@@ -230,9 +256,8 @@ private func eventually(_ condition: () async -> Bool, sourceLocation: SourceLoc
         #expect(await sources[0].calls == 0)
         #expect(await sources[1].calls == 1)
         await scheduler.setDisabled([])
-        await eventually { clock.pendingDelays == [0, 300] }
-        clock.advance(0)
-        await eventually { await sources[0].calls == 1 }
+        // 立即查询，不等定时安排
+        await eventually { await sources[0].calls == 1 && clock.pendingDelays == [300, 300] }
     }
 
     @Test func 修改频率立即生效() async {

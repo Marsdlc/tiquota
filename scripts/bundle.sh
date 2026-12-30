@@ -14,8 +14,16 @@ done
 
 swift build -c release --product Tiquota
 app="dist/Tiquota.app"
-staging="$(mktemp -d)"
-trap 'rm -rf "$staging"' EXIT
+# 和目标放在同一个磁盘上，最后替换时只是改名，不会复制到一半失败
+mkdir -p dist
+staging="$(mktemp -d "$PWD/dist/.staging.XXXXXX")"
+previous="$staging/previous.app"
+cleanup() {
+  # 旧版本已经移走、新版本却没有就位时，恢复旧版本
+  if [[ -d "$previous" && ! -d "$app" ]]; then mv "$previous" "$app"; fi
+  rm -rf "$staging"
+}
+trap cleanup EXIT
 contents="$staging/Tiquota.app/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources"
 cp .build/release/Tiquota "$contents/MacOS/"
@@ -29,7 +37,6 @@ codesign --force --sign - "$staging/Tiquota.app"
 codesign --verify --strict "$staging/Tiquota.app"
 
 # 全部成功后再替换旧版本
-mkdir -p dist
-rm -rf "$app"
+if [[ -d "$app" ]]; then mv "$app" "$previous"; fi
 mv "$staging/Tiquota.app" "$app"
 echo "已生成 $app（$(du -sh "$app" | cut -f1 | tr -d ' ')）"

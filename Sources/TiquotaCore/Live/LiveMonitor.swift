@@ -18,6 +18,12 @@ public actor LiveMonitor {
         refresh()
     }
 
+    /// 不显示这些工具，也不计入合并速率。日志仍会读取，重新启用后统计是完整的。
+    public func setExcluded(_ providers: Set<ProviderID>) {
+        tracker.excluded = providers
+        refresh()
+    }
+
     /// 订阅后立即收到当前状态。处理不及时时，只保留最新的一份。
     public func updates() -> AsyncStream<LiveSnapshot> {
         refresh()

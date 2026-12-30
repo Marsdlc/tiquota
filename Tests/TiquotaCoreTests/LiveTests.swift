@@ -111,6 +111,24 @@ private func activity(
             .snapshot(now: start + 60).sessions.map(\.phase) == [phase])
     }
 
+    @Test func 主会话重新活动后残留的子任务仍然忽略() {
+        var tracker = tracker([], ["/子": activity(.generating, since: 30, isSubtask: true)], at: 30)
+        tracker.apply(LiveUpdate(activities: ["/主": activity(.idle, since: 50)]), now: start + 50)
+        tracker.apply(LiveUpdate(activities: ["/主": activity(.runningTool, since: 70)]), now: start + 70)
+        #expect(tracker.snapshot(now: start + 71).sessions.map(\.phase) == [.runningTool])
+        // 子任务有了新的动静，才重新参与
+        tracker.apply(LiveUpdate(activities: ["/子": activity(.generating, since: 80, isSubtask: true)]), now: start + 80)
+        #expect(tracker.snapshot(now: start + 80).sessions.map(\.phase) == [.generating])
+    }
+
+    @Test func 不显示已停用的工具() {
+        var tracker = tracker([event("1")], ["/1": activity(.generating)])
+        tracker.excluded = [sample]
+        #expect(tracker.snapshot(now: start) == .empty)
+        tracker.excluded = []
+        #expect(tracker.snapshot(now: start).sessions.count == 1)
+    }
+
     @Test func 空闲信息过期也会改变显示() {
         let tracker = tracker([event("1")], ["/1": activity(.idle, since: -580, model: "旧")])
         #expect(tracker.snapshot(now: start + 19).sessions[0].model == "旧")

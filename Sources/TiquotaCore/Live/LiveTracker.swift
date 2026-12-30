@@ -63,6 +63,9 @@ struct LiveTracker {
     /// 耗时过短时速率没有意义
     static let minimumDuration: TimeInterval = 0.1
 
+    /// 已停用的工具，不显示也不计入合并速率
+    var excluded: Set<ProviderID> = []
+
     private struct Sample {
         let session: LiveSession.ID
         let projectPath: String?
@@ -80,6 +83,8 @@ struct LiveTracker {
 
     private var samples: [SampleKey: Sample] = [:]
     private var activities: [String: SessionActivity] = [:]
+    /// 主会话最近一次停下的时间。在那之前就没有动静的子任务已经被中断，不会再写日志
+    private var stoppedAt: [LiveSession.ID: Date] = [:]
 
     mutating func apply(_ update: LiveUpdate, now: Date) {
         for event in update.events {
@@ -94,14 +99,27 @@ struct LiveTracker {
                 output: event.tokens.output, total: event.tokens.total, duration: duration, receivedAt: now)
         }
         activities.merge(update.activities) { _, new in new }
+        for activity in update.activities.values where !activity.isSubtask && activity.phase == .idle {
+            stoppedAt[.init(provider: activity.provider, sessionID: activity.sessionID)] = activity.since
+        }
         samples = samples.filter { now < $0.value.receivedAt + Self.clearDuration }
         activities = activities.filter { now < $0.value.updatedAt + Self.activityTimeout }
+        // 超过这个时间，更早的子任务也已经过期，不再需要
+        stoppedAt = stoppedAt.filter { now < $0.value + Self.activityTimeout }
     }
 
     func snapshot(now: Date) -> LiveSnapshot {
-        let live = samples.values.filter { now < $0.receivedAt + Self.clearDuration }
+        let live = samples.values.filter {
+            now < $0.receivedAt + Self.clearDuration && !excluded.contains($0.session.provider)
+        }
         let samplesBySession = Dictionary(grouping: live, by: \.session)
-        let current = activities.values.filter { now < $0.updatedAt + Self.activityTimeout }
+        let current = activities.values.filter { activity in
+            guard now < activity.updatedAt + Self.activityTimeout, !excluded.contains(activity.provider) else { return false }
+            guard activity.isSubtask,
+                  let stopped = stoppedAt[.init(provider: activity.provider, sessionID: activity.sessionID)]
+            else { return true }
+            return activity.updatedAt > stopped
+        }
         let activitiesBySession = Dictionary(grouping: current) {
             LiveSession.ID(provider: $0.provider, sessionID: $0.sessionID)
         }
@@ -141,13 +159,7 @@ struct LiveTracker {
     /// 依次为生成中、执行工具、空闲，相同时取最近有动静的。不能只看谁最近有动静：
     /// 几个子任务并行时，其中一个先结束，整个会话并没有空闲。
     private static func representative(of activities: [SessionActivity]) -> SessionActivity? {
-        // 主会话停下后，在那之前就没有动静的子任务已经被中断，不会再写日志
-        let stopped = activities.filter { !$0.isSubtask }.max { $0.updatedAt < $1.updatedAt }
-            .flatMap { $0.phase == .idle ? $0.since : nil }
-        return activities.filter { activity in
-            guard activity.isSubtask, let stopped else { return true }
-            return activity.updatedAt > stopped
-        }.max { (rank($0.phase), $0.updatedAt) < (rank($1.phase), $1.updatedAt) }
+        activities.max { (rank($0.phase), $0.updatedAt) < (rank($1.phase), $1.updatedAt) }
     }
 
     private static func rank(_ phase: SessionPhase) -> Int {

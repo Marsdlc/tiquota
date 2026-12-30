@@ -9,6 +9,9 @@ final class StatusItemController {
     private let onClick: () -> Void
     private var shown: MenuBarContent?
     private var pending: Task<Void, Never>?
+    private var lastUpdate = ContinuousClock.now - .seconds(1)
+    private var resetTimer: Task<Void, Never>?
+    private var countTimer: Task<Void, Never>?
 
     var button: NSStatusBarButton? { item.button }
 
@@ -24,13 +27,21 @@ final class StatusItemController {
 
     @objc private func clicked() { onClick() }
 
-    /// 数据变化时更新，每秒最多一次，避免数字闪烁。
     private func update() {
-        let content = withObservationTracking {
-            model.displayInput(now: Date()).menuBar()
+        lastUpdate = .now
+        let input = withObservationTracking {
+            model.displayInput(now: Date())
         } onChange: { [weak self] in
             Task { @MainActor in self?.scheduleUpdate() }
         }
+        scheduleReset(at: input.nextReset)
+        let content = input.menuBar()
+        countTimer?.cancel()
+        countTimer = content.isCounting ? Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
+            self?.scheduleUpdate()
+        } : nil
         guard content != shown else { return }
         shown = content
         guard let button = item.button else { return }
@@ -40,12 +51,27 @@ final class StatusItemController {
             .compactMap { $0 }.joined(separator: "，"))
     }
 
+    /// 每秒最多更新一次，避免数字闪烁。距离上次更新已超过一秒时立即更新。
     private func scheduleUpdate() {
         guard pending == nil else { return }
+        let next = lastUpdate + .seconds(1)
+        if next <= .now { return update() }
         pending = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.sleep(until: next, clock: .continuous)
             self?.pending = nil
             self?.update()
+        }
+    }
+
+    /// 额度重置后原来的百分比失效，到时重新计算。
+    private func scheduleReset(at time: Date?) {
+        resetTimer?.cancel()
+        resetTimer = time.map { time in
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(max(time.timeIntervalSinceNow, 0) + 0.5))
+                guard !Task.isCancelled else { return }
+                self?.scheduleUpdate()
+            }
         }
     }
 

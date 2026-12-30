@@ -39,8 +39,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     private func statusItemClicked() {
         guard let button = statusItem?.button, let panel else { return }
-        if panel.isOpen { return panel.close() }
+        let wasOpen = panel.isOpen
+        panel.close()
         if NSApp.currentEvent?.type == .rightMouseDown { return showMenu(from: button) }
+        if wasOpen { return }
         panel.open(below: button)
         // 系统会在点击结束时取消高亮，稍后再设置
         DispatchQueue.main.async { button.highlight(panel.isOpen) }

@@ -37,6 +37,8 @@ public struct QuotaState: Sendable, Equatable {
     /// 最近一次查询的错误，成功后清除。
     public var error: QuotaError?
     public var isRefreshing = false
+    /// 最近一次查询的开始和完成时间
+    public var lastStartedAt: Date?
     public var lastAttemptAt: Date?
     public var nextRefreshAt: Date?
     public var consecutiveFailures = 0

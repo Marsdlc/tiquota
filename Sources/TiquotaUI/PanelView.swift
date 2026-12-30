@@ -44,6 +44,7 @@ struct PanelView: View {
 
     private func quotaRow(_ row: PanelContent.Row) -> some View {
         VStack(alignment: .leading, spacing: 2) {
+            let fits = Self.badgesFitBesideTitle(row)
             ZStack {
                 HStack(spacing: 6) {
                     ProviderIcon(provider: row.provider)
@@ -59,14 +60,35 @@ struct PanelView: View {
                 }
                 .lineLimit(1)
                 // 提醒正对着需要注意的那一列
-                columns { badge(row.short) } right: { badge(row.long) }
+                if fits { badges(row).opacity(row.isStale ? 0.6 : 1) }
             }
             .frame(height: 18)
+            if !fits { badges(row).opacity(row.isStale ? 0.6 : 1).frame(height: 18) }
             columns { cell(row.short) } right: { cell(row.long) }
-                .opacity(row.staleNote == nil ? 1 : 0.6)
+                .opacity(row.isStale ? 0.6 : 1)
         }
         .help(row.help)
         .accessibilityElement(children: .combine)
+    }
+
+    private func badges(_ row: PanelContent.Row) -> some View {
+        columns { badge(row.short) } right: { badge(row.long) }
+    }
+
+    /// 名称右边放不放得下提醒。放不下时提醒另起一行，不能盖住名称。
+    static func badgesFitBesideTitle(_ row: PanelContent.Row) -> Bool {
+        func width(_ text: String, _ size: CGFloat, _ weight: NSFont.Weight = .regular) -> CGFloat {
+            (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: size, weight: weight)]).width
+        }
+        // 图标、间距和胶囊的留白，按稍大的值估计
+        func badge(_ cell: PanelContent.Cell?) -> CGFloat? { cell?.badge.map { width($0, 11, .medium) + 26 } }
+        var title = 20 + width((row.prefix.map { $0 + " · " } ?? "") + row.title, 13, .medium)
+        if let note = row.staleNote { title += width(note, 11) + 24 }
+        let content = Self.width - 36
+        let column = (content - columnSpacing) / 2
+        if let short = badge(row.short) { return title + short <= column }
+        if let long = badge(row.long) { return title + long <= content }
+        return true
     }
 
     @ViewBuilder private func badge(_ cell: PanelContent.Cell?) -> some View {
@@ -163,10 +185,16 @@ struct PanelView: View {
     private var footer: some View {
         HStack(alignment: .bottom, spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
-                Text("今日等价成本").font(.system(size: 11)).foregroundStyle(.secondary)
+                HStack(spacing: 4) {
+                    Text("今日等价成本").font(.system(size: 11)).foregroundStyle(.secondary)
+                    if content.costWarning != nil {
+                        Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 9))
+                            .foregroundStyle(PanelContent.Level.warning.textColor).accessibilityLabel("统计不完整")
+                    }
+                }
                 Text(content.cost).font(.system(size: 20, weight: .semibold))
             }
-            .help(content.costHelp)
+            .help([content.costWarning, content.costHelp].compactMap { $0 }.joined(separator: "\n"))
             .accessibilityElement(children: .combine)
             Spacer(minLength: 0)
             HStack(spacing: 8) {

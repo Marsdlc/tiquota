@@ -222,7 +222,7 @@ private func parseLineByLine(_ source: any SessionLogSource, _ lines: [String], 
         line(second, "event_msg", #"{"type":"token_count","info":{"total_token_usage":\#(total),"last_token_usage":\#(last)}}"#)
     }
     private func output(_ second: Int) -> String {
-        line(second, "response_item", #"{"type":"function_call_output","output":"内容"}"#)
+        line(second, "response_item", #"{"type":"function_call_output","output":"内容"}"#)   // 没有编号
     }
 
     private func parse(_ lines: [String]) throws -> [UsageEvent] {
@@ -355,6 +355,22 @@ private func parseLineByLine(_ source: any SessionLogSource, _ lines: [String], 
             .generating, .runningTool, .runningTool, .runningTool, .runningTool, .runningTool, .generating, .generating,
             .idle, .generating, .runningTool, .idle, .idle, .generating,
         ])
+    }
+
+    @Test func 无效的工具返回不影响开始时间() throws {
+        func item(_ second: Int, _ type: String, _ id: String?) -> String {
+            line(second, "response_item", #"{"type":"\#(type)"\#(id.map { #","call_id":"\#($0)""# } ?? "")}"#)
+        }
+        let started = line(1, "event_msg", #"{"type":"task_started"}"#)
+        // 上一个回合迟到的结果
+        #expect(try parse([started, item(4, "function_call_output", "旧"), record("r", 5, usage(1, 0, 1))]).map(\.startedAt) == [date(1)])
+        // 重复返回
+        #expect(try parse([
+            started, item(2, "function_call", "a"), item(3, "function_call_output", "a"),
+            item(6, "function_call_output", "a"), record("r", 7, usage(1, 0, 1)),
+        ]).map(\.startedAt) == [date(3)])
+        // 没有编号的是回合开始时注入的内容，之后立即发出请求
+        #expect(try parse([started, item(4, "function_call_output", nil), record("r", 5, usage(1, 0, 1))]).map(\.startedAt) == [date(4)])
     }
 
     @Test func 归档的会话没有实时状态() throws {

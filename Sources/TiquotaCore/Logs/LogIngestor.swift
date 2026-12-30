@@ -44,6 +44,8 @@ public actor LogIngestor {
     private var catalog: PricingCatalog
     private var records: [String: LogFileRecord]?
     private var lastJob: Task<ScanReport, any Error>?
+    /// 目前仍无法读取的文件，成功读取或文件删除后移除
+    public private(set) var unreadableFiles: Set<String> = []
     private var liveHandlers: [UUID: @Sendable (LiveUpdate) async -> Void] = [:]
 
     public init(sources: [any SessionLogSource], store: UsageStore, catalog: PricingCatalog) {
@@ -195,6 +197,7 @@ public actor LogIngestor {
                 startNext()
                 guard let batch else {
                     report.failedFiles.append(candidate.path)
+                    unreadableFiles.insert(candidate.path)
                     continue
                 }
                 if !liveHandlers.isEmpty { await sendLive(Self.liveUpdate(candidate.source, candidate.path, batch)) }
@@ -205,6 +208,7 @@ public actor LogIngestor {
                     fingerprint: Self.fingerprint(of: candidate.path, before: batch.cursor.offset) ?? Data())
                 try await store.commit(record, events: batch.events.map(priced), replacing: candidate.replacing)
                 updated[candidate.path] = record
+                unreadableFiles.remove(candidate.path)
                 report.parsedFiles += 1
                 report.events += batch.events.count
                 report.skippedLines += batch.skippedLines
@@ -217,6 +221,7 @@ public actor LogIngestor {
 
     /// 源日志已删除时清理读取记录，统计数据保留。
     private func forgetMissingFiles(present: Set<String>) async throws -> ScanReport {
+        unreadableFiles.formIntersection(present)
         let missing = (records ?? [:]).keys.filter { !present.contains($0) && access($0, F_OK) != 0 }
         if !missing.isEmpty { try await store.forgetFiles(missing) }
         for path in missing { records?[path] = nil }

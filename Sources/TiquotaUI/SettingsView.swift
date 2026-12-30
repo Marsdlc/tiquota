@@ -91,11 +91,24 @@ private struct ProviderSettings: View {
 
     @ViewBuilder private func status(_ state: QuotaState?) -> some View {
         LabeledContent("状态") {
+            HStack {
+                statusText(state)
+                if let state {
+                    Button("检查") { model.refresh(state.provider) }.disabled(state.isRefreshing)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func statusText(_ state: QuotaState?) -> some View {
+        Group {
             if let state, !state.isRefreshing {
                 if let error = state.error {
                     Label(error.localizedDescription, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
                 } else if state.lastAttemptAt != nil {
                     Label("正常", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+                } else {
+                    Text("尚未查询").foregroundStyle(.secondary)
                 }
             } else {
                 Text("正在查询…").foregroundStyle(.secondary)
