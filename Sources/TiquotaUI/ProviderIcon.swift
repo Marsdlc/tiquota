@@ -5,7 +5,7 @@ import TiquotaProviders
 
 /// 工具的标志。使用应用包里的单色图标；没有打包图标时，改用几何图形。
 ///
-/// 这些标志是各公司的商标，不在仓库和公开的安装包里，见 docs/DEVELOPMENT.md 第 14 节。
+/// 这些标志是各公司的商标，只随安装包提供，不在仓库里，见 docs/DEVELOPMENT.md 第 14 节。
 struct ProviderIcon: View {
     let provider: ProviderID
     var size: CGFloat = 13

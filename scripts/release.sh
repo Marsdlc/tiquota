@@ -16,6 +16,10 @@ head="$(git rev-parse HEAD)"
 if [[ "$branch" != main ]]; then echo "请在 main 分支上发布" >&2; exit 1; fi
 if [[ -n "$changes" ]]; then echo "还有未提交的改动" >&2; exit 1; fi
 if [[ -z "${notes//[[:space:]]/}" ]]; then echo "CHANGELOG.md 里没有 $version 的更新内容" >&2; exit 1; fi
+# 图标不在仓库里，缺少时界面会变成几何图形
+for icon in claude codex antigravity; do
+  if [[ ! -s "Resources/ProviderIcons/$icon.svg" ]]; then echo "缺少图标 Resources/ProviderIcons/$icon.svg" >&2; exit 1; fi
+done
 gh auth status >/dev/null
 
 scripts/test.sh
@@ -29,7 +33,7 @@ else
 fi
 # 删除以前生成的同名安装包，避免上传旧的
 rm -f "${packages[@]}"
-scripts/package.sh --no-logos
+scripts/package.sh
 for package in "${packages[@]}"; do
   if [[ ! -f "$package" ]]; then echo "生成的版本不是 ${version}，打包期间可能有文件被修改" >&2; exit 1; fi
 done

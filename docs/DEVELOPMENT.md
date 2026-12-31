@@ -731,4 +731,7 @@ tok/min = 全部 token ÷ 响应耗时（秒）× 60
 
 使用参考项目代码的规则见 2.2。
 
-**各家标志**：Claude、OpenAI（用于 Codex）和 Antigravity 的标志是各公司的商标，不包含在本项目的授权里，所以仓库和公开的安装包都不包含它们，界面使用几何图形。本地编译时，可以在确认许可后（[OpenAI](https://openai.com/brand/)、[Anthropic](https://www.anthropic.com/legal/trademark-guidelines)、[Google](https://about.google/brand-resource-center/guidance/)）把 `claude.svg`、`codex.svg`、`antigravity.svg` 放进 `Resources/ProviderIcons`，`scripts/bundle.sh` 会自动打包。这个文件夹已被 Git 忽略。
+**各家标志**：Claude、OpenAI（用于 Codex）和 Antigravity 的标志是各公司的商标，不包含在本项目的授权里，仅用来标明对应的工具。没有取得各公司的书面许可（[OpenAI](https://openai.com/brand/)、[Anthropic](https://www.anthropic.com/legal/trademark-guidelines)、[Google](https://about.google/brand-resource-center/guidance/)），收到要求时应立即撤下。
+
+- 图标放在本机的 `Resources/ProviderIcons`（`claude.svg`、`codex.svg`、`antigravity.svg`），已被 Git 忽略，只随安装包提供。需要撤下时发布一个新版本即可，不用清理历史。
+- 没有这些文件，或者打包时加上 `--no-logos`，界面会自动改用几何图形。撤下时在 `scripts/release.sh` 里加上这个参数，并去掉对图标的检查。

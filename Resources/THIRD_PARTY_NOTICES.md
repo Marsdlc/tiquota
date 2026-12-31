@@ -3,7 +3,7 @@
 ## CodexBar
 
 - 来源：https://github.com/steipete/CodexBar
-- 使用位置：`Sources/TiquotaProviders/CLISession.swift` 中判断未登录和网络错误的部分关键词，参考了 `ClaudeStatusProbe.swift` 和 `AntigravityCLIPrintFailure.swift`；`Sources/CZstd/CZstd.c` 和 `CZstd.h` 直接取自该项目；`AntigravityLogSource.swift` 中的部分字段编号和模型别名参考了 `AntigravityProtoReader.swift` 和 `AntigravityLocalReader.swift`
+- 使用位置：`Sources/TiquotaProviders/CLISession.swift` 中判断未登录和网络错误的部分关键词，参考了 `ClaudeStatusProbe.swift` 和 `AntigravityCLIPrintFailure.swift`；`Sources/CZstd/CZstd.c` 和 `CZstd.h` 直接取自该项目；`AntigravityLogSource.swift` 中的部分字段编号和模型别名参考了 `AntigravityProtoReader.swift` 和 `AntigravityLocalReader.swift`；安装包内 `ProviderIcons` 中的图标文件取自该项目，其中的标志是 Anthropic、OpenAI 和 Google 的商标，不受 MIT 许可证覆盖
 
 ```text
 MIT License

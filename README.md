@@ -97,7 +97,7 @@ cd tiquota
 scripts/install.sh    # 编译并安装到“应用程序”文件夹
 ```
 
-`scripts/build.sh` 只编译，`scripts/test.sh` 运行测试。自行构建的版本使用本机生成的证书签名，不能安装官方版本的应用内更新，请拉取新代码后重新运行 `scripts/install.sh`。
+`scripts/build.sh` 只编译，`scripts/test.sh` 运行测试。自行构建的版本使用本机生成的证书签名，不能安装官方版本的应用内更新，请拉取新代码后重新运行 `scripts/install.sh`。各工具的标志只随官方安装包提供，自行构建时界面使用几何图形。
 
 架构、数据来源和发布流程见[开发文档](docs/DEVELOPMENT.md)，版本变化见[更新日志](CHANGELOG.md)。
 
@@ -105,4 +105,4 @@ scripts/install.sh    # 编译并安装到“应用程序”文件夹
 
 本项目使用 [MIT 许可证](LICENSE)。第三方代码及其许可证见 [THIRD_PARTY_NOTICES.md](Resources/THIRD_PARTY_NOTICES.md)。
 
-Tiquota 是独立项目，与 Anthropic、OpenAI、Google 没有关联。文中的产品名称和商标归各自所有者所有。
+Tiquota 是独立项目，与 Anthropic、OpenAI、Google 没有关联。产品名称和标志归各自所有者所有，仅用于标明对应的工具，不包含在本项目的许可证里。
