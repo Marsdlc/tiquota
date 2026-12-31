@@ -293,8 +293,11 @@ private func notices(_ content: PanelContent) -> [PanelContent.Notice] {
         #expect(input.menuBar().isStale && !sampleInput().menuBar().isStale)
         #expect(live(nil, [])?.isStale == true && input.panel().tightest?.isStale == true)
         #expect(input.panel().tightest?.help.contains("上次更新失败") == true)
+        // 只在左侧显示时，优先速率或时长；额度快用完时显示百分比
+        #expect(live(true, [(.generating, 5)])?.single == "9%")
         input.settings.disabledProviders = [.codex]
         #expect(live(nil, []) == nil)
+        #expect(live(true, [(.generating, 5)])?.single == "84 tok/s" && live(nil, [(.runningTool, 5)])?.single == "5 秒")
     }
 
     @Test func 数字和模型名称() {
@@ -310,14 +313,18 @@ private func notices(_ content: PanelContent) -> [PanelContent.Notice] {
         let left = CGRect(x: 0, y: 950, width: 663.5, height: 32), right = CGRect(x: 848.5, y: 950, width: 663.5, height: 32)
         let geometry = try #require(NotchGeometry(screen: screen, topInset: 32, left: left, right: right))
         #expect(geometry.notch == CGRect(x: 663.5, y: 950, width: 185, height: 32))
-        #expect(geometry.collapsedSize(hasWings: false) == CGSize(width: 185, height: 32))
-        #expect(geometry.collapsedSize(hasWings: true).width == 341)
-        #expect(geometry.frame(for: CGSize(width: 560, height: 300)) == CGRect(x: 476, y: 682, width: 560, height: 300))
+        #expect(geometry.collapsedArea(hasWings: false, isLeftOnly: true) == IslandArea(size: CGSize(width: 185, height: 32)))
+        #expect(geometry.frame(for: geometry.collapsedArea(hasWings: true, isLeftOnly: false)) == CGRect(x: 585.5, y: 950, width: 341, height: 32))
+        // 只在左侧显示时，右边正好停在刘海边缘，不碰右侧的菜单栏图标
+        let left94 = geometry.collapsedArea(hasWings: true, isLeftOnly: true)
+        #expect(geometry.frame(for: left94) == CGRect(x: 569.5, y: 950, width: 279, height: 32))
+        #expect(geometry.contains(CGPoint(x: 570, y: 960), area: left94) && !geometry.contains(CGPoint(x: 850, y: 960), area: left94))
+        #expect(geometry.frame(for: IslandArea(size: CGSize(width: 560, height: 300))) == CGRect(x: 476, y: 682, width: 560, height: 300))
         // 顶边算在里面，停在其他三边外侧时必须算移出
-        let size = CGSize(width: 560, height: 300)
-        #expect(geometry.contains(CGPoint(x: 756, y: 982), size: size) && geometry.contains(CGPoint(x: 476, y: 700), size: size))
+        let size = IslandArea(size: CGSize(width: 560, height: 300))
+        #expect(geometry.contains(CGPoint(x: 756, y: 982), area: size) && geometry.contains(CGPoint(x: 476, y: 700), area: size))
         for point in [CGPoint(x: 475, y: 900), CGPoint(x: 1037, y: 900), CGPoint(x: 756, y: 681)] {
-            #expect(!geometry.contains(point, size: size))
+            #expect(!geometry.contains(point, area: size))
         }
         #expect(NotchGeometry(screen: screen, topInset: 0, left: nil, right: nil) == nil)
     }
@@ -475,6 +482,8 @@ private func notices(_ content: PanelContent) -> [PanelContent.Notice] {
         ].enumerated() {
             let size = try render(WingsView(content: content, notchWidth: 185).frame(height: 32), "wings-\(index)")
             #expect(size == CGSize(width: 341, height: 32))
+            let single = WingsView(content: content, notchWidth: 185, isLeftOnly: true)
+            #expect(try render(single.frame(height: 32), "wings-left-\(index)") == CGSize(width: 279, height: 32))
         }
     }
 

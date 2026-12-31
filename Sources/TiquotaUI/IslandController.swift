@@ -28,7 +28,8 @@ final class IslandController {
     private let onSettings: () -> Void
     private let onDetails: (ProviderID?) -> Void
     private var panel: IslandPanel?
-    private var targetSize = CGSize.zero
+    private var tracker: PointerTrackingView?
+    private var targetArea = IslandArea(size: .zero)
     private var settleTask: Task<Void, Never>?
     private var pointerTask: Task<Void, Never>?
     private var clickMonitors: [Any] = []
@@ -151,12 +152,13 @@ final class IslandController {
             panel?.orderOut(nil)
             panel?.contentView = nil
             panel = nil
+            tracker = nil
         } else {
             if panel == nil { panel = makePanel() }
             // 内容大小可能没有变化，界面不会再通知，所以这里直接算出来
-            targetSize = .zero
+            targetArea = IslandArea(size: .zero)
             let hasWings = model.displayInput(now: Date()).wings() != nil
-            resize(to: state.targetSize(hasWings: hasWings), animated: false)
+            resize(to: state.targetArea(hasWings: hasWings, isLeftOnly: !model.settings.usesBothWings), animated: false)
             panel?.orderFrontRegardless()
         }
         onVisibilityChange()
@@ -193,10 +195,9 @@ final class IslandController {
         hosting.sizingOptions = []
         let tracker = PointerTrackingView()
         tracker.onChange = { [weak self] in self?.pointerMoved(isInside: $0) }
-        hosting.frame = tracker.bounds
-        hosting.autoresizingMask = [.width, .height]
-        tracker.addSubview(hosting)
+        tracker.content = hosting
         panel.contentView = tracker
+        self.tracker = tracker
         return panel
     }
 
@@ -269,21 +270,28 @@ final class IslandController {
     }
 
     /// 变大时先放大窗口再播放动画，变小时等动画结束再收紧，这样内容不会被裁掉，多余的区域也不会挡住点击。
-    private func resize(to size: CGSize, animated: Bool) {
-        guard let geometry = state.geometry, let panel, size != targetSize else { return }
-        targetSize = size
-        let target = geometry.frame(for: size)
+    private func resize(to area: IslandArea, animated: Bool) {
+        guard let geometry = state.geometry, let panel, area != targetArea else { return }
+        targetArea = area
+        let target = geometry.frame(for: area)
         settleTask?.cancel()
-        guard animated else { return panel.setFrame(target, display: true) }
-        panel.setFrame(panel.frame.union(target), display: true)
-        settleTask = Task { [weak self, weak panel] in
+        guard animated else { return setFrame(target) }
+        setFrame(panel.frame.union(target))
+        settleTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(Self.animationDuration + 0.15))
-            guard !Task.isCancelled else { return }
-            panel?.setFrame(target, display: true)
+            guard !Task.isCancelled, let self else { return }
+            setFrame(target)
             // 窗口变小后鼠标可能已经在外面，这时不会再收到移出的通知
-            guard let self, self.state.isExpanded, self.hasPointerEntered else { return }
+            guard self.state.isExpanded, self.hasPointerEntered else { return }
             self.pointerMoved(isInside: self.isPointerInside)
         }
+    }
+
+    /// 窗口不一定以刘海为中心，内容的位置要同时调整，才能在屏幕上保持不动。
+    private func setFrame(_ frame: NSRect) {
+        guard let geometry = state.geometry else { return }
+        tracker?.contentCenter = geometry.notch.midX - frame.minX
+        panel?.setFrame(frame, display: true)
     }
 
     // MARK: - 鼠标
@@ -293,7 +301,7 @@ final class IslandController {
 
     private var isPointerInside: Bool {
         guard let geometry = state.geometry else { return false }
-        return geometry.contains(NSEvent.mouseLocation, size: targetSize)
+        return geometry.contains(NSEvent.mouseLocation, area: targetArea)
     }
 
     private func pointerMoved(isInside: Bool) {
@@ -321,13 +329,15 @@ final class IslandController {
 }
 
 extension IslandState {
-    func targetSize(hasWings: Bool) -> CGSize {
-        guard let geometry else { return .zero }
+    func targetArea(hasWings: Bool, isLeftOnly: Bool) -> IslandArea {
+        guard let geometry else { return IslandArea(size: .zero) }
         if !isExpanded, alert != nil {
-            return CGSize(width: max(AlertBanner.width, geometry.notch.width), height: geometry.notch.height + AlertBanner.height)
+            return IslandArea(size: CGSize(
+                width: max(AlertBanner.width, geometry.notch.width), height: geometry.notch.height + AlertBanner.height))
         }
         return isExpanded
-            ? CGSize(width: NotchGeometry.expandedWidth, height: boardHeight) : geometry.collapsedSize(hasWings: hasWings)
+            ? IslandArea(size: CGSize(width: NotchGeometry.expandedWidth, height: boardHeight))
+            : geometry.collapsedArea(hasWings: hasWings, isLeftOnly: isLeftOnly)
     }
 }
 
@@ -346,6 +356,23 @@ final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
 
 private final class PointerTrackingView: NSView {
     var onChange: (Bool) -> Void = { _ in }
+    /// 宽度固定，以刘海为中心摆放，不随窗口宽度变化
+    var content: NSView? {
+        didSet {
+            oldValue?.removeFromSuperview()
+            if let content { addSubview(content) }
+            placeContent()
+        }
+    }
+    /// 刘海中心在窗口里的横坐标
+    var contentCenter: CGFloat = 0 { didSet { placeContent() } }
+
+    override func resizeSubviews(withOldSize oldSize: NSSize) { placeContent() }
+
+    private func placeContent() {
+        let width = NotchGeometry.expandedWidth
+        content?.frame = NSRect(x: contentCenter - width / 2, y: 0, width: width, height: bounds.height)
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -367,7 +394,7 @@ private struct IslandRoot: View {
     let onClose: () -> Void
     let onSettings: () -> Void
     let onDetails: (ProviderID?) -> Void
-    let onResize: (CGSize) -> Void
+    let onResize: (IslandArea) -> Void
     let onBoardHeight: (CGFloat) -> Void
     let onPin: (Bool) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -387,7 +414,8 @@ private struct IslandRoot: View {
 
     private func island(_ input: DisplayInput) -> some View {
         let wings = input.wings()
-        let size = state.targetSize(hasWings: wings != nil)
+        let isLeftOnly = !input.settings.usesBothWings
+        let area = state.targetArea(hasWings: wings != nil, isLeftOnly: isLeftOnly), size = area.size
         let radius = state.isExpanded ? NotchGeometry.expandedRadius
             : state.alert != nil ? AlertBanner.radius : NotchGeometry.collapsedRadius
         let shape = UnevenRoundedRectangle(
@@ -408,7 +436,7 @@ private struct IslandRoot: View {
                 AlertBanner(content: alert).padding(.top, notch.height)
                     .transition(.asymmetric(insertion: .opacity, removal: .opacity.animation(.easeOut(duration: 0.14))))
             } else if let wings, let notch = state.geometry?.notch {
-                WingsView(content: wings, notchWidth: notch.width)
+                WingsView(content: wings, notchWidth: notch.width, isLeftOnly: isLeftOnly)
                     .transition(.asymmetric(
                         insertion: .opacity.animation(.easeIn(duration: 0.16).delay(0.16)),
                         removal: .opacity.animation(.easeOut(duration: 0.08))))
@@ -419,8 +447,9 @@ private struct IslandRoot: View {
         .clipShape(shape)
         .contentShape(shape)
         .onTapGesture { if !state.isExpanded { onExpand() } }
-        .animation(reduceMotion ? nil : .smooth(duration: IslandController.animationDuration), value: size)
-        .onChange(of: size, initial: true) { onResize(size) }
+        .offset(x: area.offset)
+        .animation(reduceMotion ? nil : .smooth(duration: IslandController.animationDuration), value: area)
+        .onChange(of: area, initial: true) { onResize(area) }
         .onChange(of: state.board.isPinned) { onPin(state.board.isPinned) }
     }
 }
@@ -436,27 +465,30 @@ extension View {
     }
 }
 
-/// 收起时刘海两侧的内容。
+/// 收起时刘海左侧或两侧的内容。
 struct WingsView: View {
     let content: WingContent
     let notchWidth: CGFloat
+    var isLeftOnly = false
 
     var body: some View {
         HStack(spacing: 0) {
             HStack(spacing: 6) {
                 symbol.opacity(isQuotaSymbol && content.isStale ? 0.6 : 1)
-                Text(content.left).foregroundStyle(content.isLeftCritical ? PanelContent.Level.criticalText : .white)
+                Text(isLeftOnly ? content.single : content.left).foregroundStyle(content.isLeftCritical ? PanelContent.Level.criticalText : .white)
                     .opacity(content.isStale ? 0.6 : 1)
                 Spacer(minLength: 0)
             }
             .padding(.leading, 10).padding(.trailing, 2)
-            .frame(width: NotchGeometry.wingWidth)
+            .frame(width: isLeftOnly ? NotchGeometry.singleWingWidth : NotchGeometry.wingWidth)
             Color.clear.frame(width: notchWidth)
-            Text(content.right).foregroundStyle(content.isRightCritical ? PanelContent.Level.criticalText : .white)
-                // 右侧只有在显示重置倒计时的时候才属于额度，速率不受影响
-                .opacity(content.isRightCritical && content.isStale ? 0.6 : 1)
-                .padding(.leading, 4).padding(.trailing, 11)
-                .frame(width: NotchGeometry.wingWidth, alignment: .trailing)
+            if !isLeftOnly {
+                Text(content.right).foregroundStyle(content.isRightCritical ? PanelContent.Level.criticalText : .white)
+                    // 右侧只有在显示重置倒计时的时候才属于额度，速率不受影响
+                    .opacity(content.isRightCritical && content.isStale ? 0.6 : 1)
+                    .padding(.leading, 4).padding(.trailing, 11)
+                    .frame(width: NotchGeometry.wingWidth, alignment: .trailing)
+            }
         }
         .font(.system(size: 12, weight: .medium)).monospacedDigit()
         .lineLimit(1).minimumScaleFactor(0.75)

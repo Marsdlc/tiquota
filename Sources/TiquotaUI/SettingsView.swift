@@ -34,6 +34,11 @@ private struct GeneralSettings: View {
                 }
             }
             Section("灵动岛") {
+                Picker("收起时的内容", selection: $model.settings.usesBothWings) {
+                    Text("只在刘海左侧").tag(false)
+                    Text("刘海两侧").tag(true)
+                }
+                Text("放在两侧时，右边可能挡住菜单栏图标。").font(.caption).foregroundStyle(.secondary)
                 Toggle("鼠标移到刘海时自动展开", isOn: $model.settings.expandsOnHover)
                 Text("关闭后，点击刘海展开。没有刘海的屏幕使用菜单栏图标。").font(.caption).foregroundStyle(.secondary)
             }

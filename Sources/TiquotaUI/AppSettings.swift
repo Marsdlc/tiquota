@@ -15,6 +15,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     var showsRateInMenuBar = true
     var rateUnit = RateUnit.perSecond
     var expandsOnHover = true
+    /// 收起时刘海右侧也显示内容。菜单栏图标多时会被挡住，所以默认关闭
+    var usesBothWings = false
     var alertsEnabled = true
     /// 剩余额度降到这些百分比时提醒，0 表示用完
     var alertThresholds: Set<Int> = [25, 10]
@@ -39,6 +41,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         showsRateInMenuBar = read(.showsRateInMenuBar, showsRateInMenuBar)
         rateUnit = read(.rateUnit, rateUnit)
         expandsOnHover = read(.expandsOnHover, expandsOnHover)
+        usesBothWings = read(.usesBothWings, usesBothWings)
         alertsEnabled = read(.alertsEnabled, alertsEnabled)
         alertThresholds = read(.alertThresholds, alertThresholds)
         alertsOnRecovery = read(.alertsOnRecovery, alertsOnRecovery)

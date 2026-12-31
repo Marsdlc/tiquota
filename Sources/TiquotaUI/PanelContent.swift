@@ -136,6 +136,9 @@ struct WingContent: Equatable {
     /// 正在计时，需要每秒更新
     var isCounting = false
 
+    /// 只在左侧显示时的文字。图标的颜色已经能区分状态，所以优先显示速率或时长
+    var single: String { isLeftCritical || right.isEmpty ? left : right }
+
     func with(right: String, isCounting: Bool = false) -> WingContent {
         WingContent(
             symbol: symbol, left: left, right: right, isLeftCritical: isLeftCritical,
