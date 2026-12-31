@@ -1,0 +1,362 @@
+import AppKit
+import SwiftUI
+
+/// 灵动岛的状态。由控制器修改，界面只读取。
+@MainActor @Observable
+final class IslandState {
+    let board = BoardState()
+    var isExpanded = false
+    fileprivate(set) var geometry: NotchGeometry?
+    /// 展开后内容的高度
+    fileprivate(set) var boardHeight: CGFloat = 0
+}
+
+/// 刘海位置的常驻窗口：平时与刘海同高，展开后变成面板。没有刘海的屏幕上不显示。
+@MainActor
+final class IslandController {
+    /// 窗口大小随动画结束再收紧，期间保持能容纳前后两种大小
+    static let animationDuration = 0.36
+    private static let hoverDelay = 0.16
+    private static let leaveDelay = 0.35
+
+    let state = IslandState()
+    private let model: AppModel
+    private let onSettings: () -> Void
+    private var panel: IslandPanel?
+    private var targetSize = CGSize.zero
+    private var settleTask: Task<Void, Never>?
+    private var pointerTask: Task<Void, Never>?
+    private var clickMonitors: [Any] = []
+    /// 菜单栏图标所在的窗口。点击图标由图标自己处理
+    var statusItemWindow: () -> NSWindow? = { nil }
+    /// 灵动岛出现或消失时调用，例如接上外接屏后合盖
+    var onVisibilityChange: () -> Void = {}
+
+    var isVisible: Bool { state.geometry != nil }
+    /// 灵动岛所在的屏幕
+    var screen: NSScreen? { NSScreen.screens.first { $0.frame == state.geometry?.screen } }
+
+    init(model: AppModel, onSettings: @escaping () -> Void) {
+        self.model = model
+        self.onSettings = onSettings
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateScreen() }
+        }
+        updateScreen()
+    }
+
+    private func updateScreen() {
+        let geometry = NSScreen.screens.lazy.compactMap { NotchGeometry($0) }.first
+        guard geometry != state.geometry else { return }
+        close()
+        state.geometry = geometry
+        if geometry == nil {
+            settleTask?.cancel()
+            panel?.orderOut(nil)
+            panel?.contentView = nil
+            panel = nil
+        } else {
+            if panel == nil { panel = makePanel() }
+            // 内容大小可能没有变化，界面不会再通知，所以这里直接算出来
+            targetSize = .zero
+            let hasWings = model.displayInput(now: Date()).wings() != nil
+            resize(to: state.targetSize(hasWings: hasWings), animated: false)
+            panel?.orderFrontRegardless()
+        }
+        onVisibilityChange()
+    }
+
+    private func makePanel() -> IslandPanel {
+        let panel = IslandPanel(
+            contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        // 要盖住菜单栏
+        panel.level = NSWindow.Level(NSWindow.Level.mainMenu.rawValue + 3)
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        // 动画全部由界面负责，窗口自己不做过渡
+        panel.animationBehavior = .none
+        panel.allowsToolTipsWhenApplicationIsInactive = true
+        panel.appearance = NSAppearance(named: .darkAqua)
+        let hosting = FirstMouseHostingView(rootView: IslandRoot(
+            model: model, state: state,
+            onExpand: { [weak self] in self?.expand() }, onClose: { [weak self] in self?.close() },
+            onSettings: { [weak self] in
+                self?.close()
+                self?.onSettings()
+            }, onResize: { [weak self] in self?.resize(to: $0, animated: true) },
+            onBoardHeight: { [weak self] in self?.boardHeightChanged($0) },
+            onPin: { [weak self] in self?.pinChanged($0) }))
+        hosting.sizingOptions = []
+        let tracker = PointerTrackingView()
+        tracker.onChange = { [weak self] in self?.pointerMoved(isInside: $0) }
+        hosting.frame = tracker.bounds
+        hosting.autoresizingMask = [.width, .height]
+        tracker.addSubview(hosting)
+        panel.contentView = tracker
+        return panel
+    }
+
+    // MARK: - 展开和收起
+
+    func toggle() { state.isExpanded ? close() : expand() }
+
+    func expand() {
+        guard let geometry = state.geometry, !state.isExpanded else { return }
+        pointerTask?.cancel()
+        model.preloadReport()
+        hasPointerEntered = isPointerInside
+        if !state.board.isPinned { state.board.reset(hasSessions: model.hasSessions) }
+        // 先量好高度再展开，动画才能一次到位
+        let view = NSHostingView(rootView: LiveBoardView(model: model, state: state.board))
+        state.boardHeight = min(view.fittingSize.height, geometry.maximumHeight)
+        state.isExpanded = true
+        // 全局监听收不到本应用窗口的点击，例如设置窗口，要另外监听
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown]
+        clickMonitors = [
+            NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in
+                Task { @MainActor in self?.clickedOutside() }
+            },
+            NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak self] event in
+                MainActor.assumeIsolated {
+                    if let self, let window = event.window, window !== self.panel, window !== self.statusItemWindow() {
+                        self.clickedOutside()
+                    }
+                }
+                return event
+            },
+        ].compactMap { $0 }
+    }
+
+    private func clickedOutside() {
+        guard !state.board.isPinned, !isPointerInside else { return }
+        collapse()
+    }
+
+    /// 取消固定时鼠标可能早已移开，不会再有移出的通知。
+    private func pinChanged(_ isPinned: Bool) {
+        if !isPinned, state.isExpanded, !isPointerInside { pointerMoved(isInside: false) }
+    }
+
+    /// 用户主动收起，同时取消固定。
+    func close() {
+        state.board.isPinned = false
+        collapse()
+    }
+
+    private func collapse() {
+        pointerTask?.cancel()
+        clickMonitors.forEach(NSEvent.removeMonitor)
+        clickMonitors = []
+        guard state.isExpanded else { return }
+        state.isExpanded = false
+    }
+
+    private func boardHeightChanged(_ height: CGFloat) {
+        guard let geometry = state.geometry, state.isExpanded else { return }
+        state.boardHeight = min(height, geometry.maximumHeight)
+    }
+
+    /// 变大时先放大窗口再播放动画，变小时等动画结束再收紧，这样内容不会被裁掉，多余的区域也不会挡住点击。
+    private func resize(to size: CGSize, animated: Bool) {
+        guard let geometry = state.geometry, let panel, size != targetSize else { return }
+        targetSize = size
+        let target = geometry.frame(for: size)
+        settleTask?.cancel()
+        guard animated else { return panel.setFrame(target, display: true) }
+        panel.setFrame(panel.frame.union(target), display: true)
+        settleTask = Task { [weak self, weak panel] in
+            try? await Task.sleep(for: .seconds(Self.animationDuration + 0.15))
+            guard !Task.isCancelled else { return }
+            panel?.setFrame(target, display: true)
+            // 窗口变小后鼠标可能已经在外面，这时不会再收到移出的通知
+            guard let self, self.state.isExpanded, self.hasPointerEntered else { return }
+            self.pointerMoved(isInside: self.isPointerInside)
+        }
+    }
+
+    // MARK: - 鼠标
+
+    /// 展开后鼠标是否进来过。从菜单栏图标打开时鼠标在外面，不能立即收起
+    private var hasPointerEntered = false
+
+    private var isPointerInside: Bool {
+        guard let geometry = state.geometry else { return false }
+        return geometry.contains(NSEvent.mouseLocation, size: targetSize)
+    }
+
+    private func pointerMoved(isInside: Bool) {
+        pointerTask?.cancel()
+        if isInside { hasPointerEntered = true }
+        if isInside, !state.isExpanded {
+            guard model.settings.expandsOnHover else { return }
+            schedule(after: Self.hoverDelay) { $0.isPointerInside ? $0.expand() : () }
+        } else if !isInside, state.isExpanded {
+            schedule(after: Self.leaveDelay) { controller in
+                guard !controller.state.board.isPinned, !controller.isPointerInside else { return }
+                controller.collapse()
+            }
+        }
+    }
+
+    private func schedule(after delay: Double, _ action: @escaping @MainActor (IslandController) -> Void) {
+        pointerTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self else { return }
+            action(self)
+        }
+    }
+}
+
+extension IslandState {
+    func targetSize(hasWings: Bool) -> CGSize {
+        guard let geometry else { return .zero }
+        return isExpanded
+            ? CGSize(width: NotchGeometry.expandedWidth, height: boardHeight) : geometry.collapsedSize(hasWings: hasWings)
+    }
+}
+
+private final class IslandPanel: NSPanel {
+    // 不抢走正在输入的窗口的焦点
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+    // 系统默认会把窗口移到菜单栏下方
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+}
+
+/// 窗口不在前台时，第一次点击也能直接操作按钮。
+final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+private final class PointerTrackingView: NSView {
+    var onChange: (Bool) -> Void = { _ in }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(
+            rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+    }
+
+    override func mouseEntered(with event: NSEvent) { onChange(true) }
+    override func mouseExited(with event: NSEvent) { onChange(false) }
+}
+
+// MARK: - 界面
+
+private struct IslandRoot: View {
+    let model: AppModel
+    let state: IslandState
+    let onExpand: () -> Void
+    let onClose: () -> Void
+    let onSettings: () -> Void
+    let onResize: (CGSize) -> Void
+    let onBoardHeight: (CGFloat) -> Void
+    let onPin: (Bool) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let input = model.displayInput(now: Date())
+        let wings = input.wings()
+        let isCounting = state.isExpanded
+            ? model.live.sessions.contains { $0.phase != .idle } : wings?.isCounting == true
+        // 需要计时的时候才每秒更新。只剩刘海时没有内容会随时间变化，等数据更新即可
+        let interval: Double = isCounting ? 1 : state.isExpanded || wings != nil ? 15 : 3600
+        TimelineView(.periodic(from: .now, by: interval)) { context in
+            island(model.displayInput(now: max(context.date, Date())))
+        }
+        .pinnedToTop()
+    }
+
+    private func island(_ input: DisplayInput) -> some View {
+        let wings = input.wings()
+        let size = state.targetSize(hasWings: wings != nil)
+        let radius = state.isExpanded ? NotchGeometry.expandedRadius : NotchGeometry.collapsedRadius
+        let shape = UnevenRoundedRectangle(
+            bottomLeadingRadius: radius, bottomTrailingRadius: radius, style: .continuous)
+        return ZStack(alignment: .top) {
+            if state.isExpanded {
+                ScrollView(.vertical) {
+                    LiveBoardView(
+                        model: model, state: state.board, now: input.now, onSettings: onSettings, onClose: onClose)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { onBoardHeight($0) }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(width: NotchGeometry.expandedWidth, height: size.height)
+                // 收起时先淡出面板，再淡入两侧的文字，避免叠在一起
+                .transition(.asymmetric(insertion: .opacity, removal: .opacity.animation(.easeOut(duration: 0.14))))
+            } else if let wings, let notch = state.geometry?.notch {
+                WingsView(content: wings, notchWidth: notch.width)
+                    .transition(.asymmetric(
+                        insertion: .opacity.animation(.easeIn(duration: 0.16).delay(0.16)),
+                        removal: .opacity.animation(.easeOut(duration: 0.08))))
+            }
+        }
+        .frame(width: size.width, height: size.height, alignment: .top)
+        .background(BoardBackground(shape: shape, isExpanded: state.isExpanded))
+        .clipShape(shape)
+        .contentShape(shape)
+        .onTapGesture { if !state.isExpanded { onExpand() } }
+        .animation(reduceMotion ? nil : .smooth(duration: IslandController.animationDuration), value: size)
+        .onChange(of: size, initial: true) { onResize(size) }
+        .onChange(of: state.board.isPinned) { onPin(state.board.isPinned) }
+    }
+}
+
+extension View {
+    /// 始终贴着窗口顶边，内容比窗口高时也一样。
+    ///
+    /// 切换页面时内容先变高，窗口随后才放大。最小尺寸必须写成 0：
+    /// 不写时外框会跟着内容一起变大，然后被居中摆放，整个面板就会往下掉一截再弹回来。
+    func pinnedToTop() -> some View {
+        frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .top)
+            .ignoresSafeArea()
+    }
+}
+
+/// 收起时刘海两侧的内容。
+struct WingsView: View {
+    let content: WingContent
+    let notchWidth: CGFloat
+
+    var body: some View {
+        HStack(spacing: 0) {
+            HStack(spacing: 6) {
+                symbol.opacity(isQuotaSymbol && content.isStale ? 0.6 : 1)
+                Text(content.left).foregroundStyle(content.isLeftCritical ? PanelContent.Level.criticalText : .white)
+                    .opacity(content.isStale ? 0.6 : 1)
+                Spacer(minLength: 0)
+            }
+            .padding(.leading, 10).padding(.trailing, 2)
+            .frame(width: NotchGeometry.wingWidth)
+            Color.clear.frame(width: notchWidth)
+            Text(content.right).foregroundStyle(content.isRightCritical ? PanelContent.Level.criticalText : .white)
+                // 右侧只有在显示重置倒计时的时候才属于额度，速率不受影响
+                .opacity(content.isRightCritical && content.isStale ? 0.6 : 1)
+                .padding(.leading, 4).padding(.trailing, 11)
+                .frame(width: NotchGeometry.wingWidth, alignment: .trailing)
+        }
+        .font(.system(size: 12, weight: .medium)).monospacedDigit()
+        .lineLimit(1).minimumScaleFactor(0.75)
+        .frame(maxHeight: .infinity)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Tiquota，\(content.left)，\(content.right)" + (content.isStale ? "，额度数据已过时" : ""))
+        .accessibilityAddTraits(.isButton)
+    }
+
+    private var isQuotaSymbol: Bool { if case .quota = content.symbol { true } else { false } }
+
+    @ViewBuilder private var symbol: some View {
+        switch content.symbol {
+        case .phase(let phase): PhaseOrb(phase: phase, size: 18)
+        case .quota(let value):
+            QuotaRing(remaining: value * 100, level: .critical).frame(width: 13, height: 13)
+        }
+    }
+}

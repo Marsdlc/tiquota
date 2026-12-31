@@ -14,6 +14,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     var executablePaths: [ProviderID: String] = [:]
     var showsRateInMenuBar = true
     var rateUnit = RateUnit.perSecond
+    var expandsOnHover = true
 
     init() {}
 
@@ -28,6 +29,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         executablePaths = read(.executablePaths, executablePaths)
         showsRateInMenuBar = read(.showsRateInMenuBar, showsRateInMenuBar)
         rateUnit = read(.rateUnit, rateUnit)
+        expandsOnHover = read(.expandsOnHover, expandsOnHover)
     }
 
     private static let key = "settings"

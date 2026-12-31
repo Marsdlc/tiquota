@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 public struct ScanReport: Sendable, Equatable {
@@ -205,7 +204,7 @@ public actor LogIngestor {
                     path: candidate.path, provider: candidate.source.provider, inode: candidate.inode,
                     size: candidate.size, modifiedAt: candidate.modifiedAt,
                     parserVersion: candidate.source.parserVersion, cursor: batch.cursor,
-                    fingerprint: Self.fingerprint(of: candidate.path, before: batch.cursor.offset) ?? Data())
+                    fingerprint: LogReader.fingerprint(of: candidate.path, before: batch.cursor.offset) ?? Data())
                 try await store.commit(record, events: batch.events.map(priced), replacing: candidate.replacing)
                 updated[candidate.path] = record
                 unreadableFiles.remove(candidate.path)
@@ -266,7 +265,7 @@ public actor LogIngestor {
                 if known.size == size, known.modifiedAt == modifiedAt { return nil }
                 // 只有变长、且已读部分没有变化时才接着读，否则说明被截断或重写，从头解析。
                 // 去重键保证不会重复统计
-                if size > known.size, known.fingerprint == fingerprint(of: path, before: known.cursor.offset) {
+                if size > known.size, known.fingerprint == LogReader.fingerprint(of: path, before: known.cursor.offset) {
                     cursor = known.cursor
                 }
             }
@@ -274,16 +273,6 @@ public actor LogIngestor {
         return Candidate(
             source: source, path: path, inode: inode, size: size, modifiedAt: modifiedAt,
             cursor: cursor, replacing: replacing)
-    }
-
-    /// 读取位置之前最多 1 KB 内容的摘要。
-    private static func fingerprint(of path: String, before offset: Int64) -> Data? {
-        let fd = open(path, O_RDONLY | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
-        var buffer = [UInt8](repeating: 0, count: Int(min(offset, 1024)))
-        guard pread(fd, &buffer, buffer.count, offset - Int64(buffer.count)) == buffer.count else { return nil }
-        return Data(SHA256.hash(data: buffer))
     }
 
     // MARK: - 目录

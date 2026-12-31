@@ -6,10 +6,16 @@ import TiquotaProviders
 /// 应用状态。把数据层的更新汇总到主线程，供界面使用。
 @MainActor @Observable
 final class AppModel {
-    private(set) var providers: [ProviderDescriptor] = []
+    var providers: [ProviderDescriptor] = []
     private(set) var states: [ProviderID: QuotaState] = [:]
     private(set) var live = LiveSnapshot.empty
     private(set) var todayCost: UsageSummary?
+    /// 活跃会话的标题。可能来自提示词，只留在内存里
+    private(set) var titles: [LiveSession.ID: String] = [:]
+    /// 活跃会话的累计 token
+    private(set) var sessionTokens: [LiveSession.ID: Int] = [:]
+    /// 用量页的统计，打开用量页时才读取
+    private var report: UsageReport?
     /// 数据库无法使用时的说明，不影响额度功能
     private(set) var problem: String?
     /// 无法读取的日志文件数，大于 0 时统计不完整
@@ -26,9 +32,14 @@ final class AppModel {
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let environment = CommandEnvironment.shared
     @ObservationIgnored private var scheduler: QuotaScheduler?
-    @ObservationIgnored private var store: UsageStore?
+    @ObservationIgnored var store: UsageStore?
     @ObservationIgnored private var systemEvents: SystemEvents?
     @ObservationIgnored private var costTask: Task<Void, Never>?
+    /// 正在显示用量页的面板数
+    @ObservationIgnored private var usageViewers = 0
+    @ObservationIgnored private var titleTask: Task<Void, Never>?
+    /// 读取标题期间又有变化，完成后要再读一次
+    @ObservationIgnored private var needsTitles = false
     @ObservationIgnored private let monitor = LiveMonitor()
     @ObservationIgnored private var reconnectedAt: Date?
 
@@ -44,10 +55,14 @@ final class AppModel {
         await startUsage()
     }
 
+    /// 有没有可以显示的会话
+    var hasSessions: Bool { live.sessions.contains { !settings.disabledProviders.contains($0.id.provider) } }
+
     func displayInput(now: Date) -> DisplayInput {
         DisplayInput(
-            providers: providers.map { ($0.id, $0.displayName, $0.command) }, states: states, live: live,
-            todayCost: todayCost, problem: problem, unreadableFiles: unreadableFiles, settings: settings, now: now)
+            providers: providers.map {
+                ProviderInfo(id: $0.id, name: $0.displayName, command: $0.command, hasUsage: $0.logs != nil)
+            }, states: states, live: live, titles: titles, sessionTokens: sessionTokens, todayCost: todayCost, problem: problem, unreadableFiles: unreadableFiles, settings: settings, now: now)
     }
 
     // MARK: - 额度
@@ -141,7 +156,7 @@ final class AppModel {
         await monitor.setExcluded(settings.disabledProviders)
         let snapshots = await monitor.updates()
         Task { [weak self] in
-            for await snapshot in snapshots { self?.live = snapshot }
+            for await snapshot in snapshots { self?.liveChanged(snapshot) }
         }
         Task.detached(priority: .utility) { [weak self] in
             await ingestor.watch(onLive: { await monitor.apply($0) }, onScan: { [weak self] result in
@@ -158,9 +173,88 @@ final class AppModel {
                 try? await Task.sleep(for: .seconds(3600))
             }
         }
-        NotificationCenter.default.addObserver(forName: .NSCalendarDayChanged, object: nil, queue: .main) { [weak self] _ in
-            Task { [weak self] in await self?.updateCost() }
+        // 日期或时区变化后，每天的用量要重新划分
+        for name in [Notification.Name.NSCalendarDayChanged, .NSSystemTimeZoneDidChange] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                NSTimeZone.resetSystemTimeZone()
+                tzset()
+                Task { [weak self] in await self?.updateCost() }
+            }
         }
+    }
+
+    private func liveChanged(_ snapshot: LiveSnapshot) {
+        let hasNewSession = !Set(snapshot.sessions.map(\.id)).isSubset(of: live.sessions.map(\.id))
+        live = snapshot
+        updateTitles()
+        if hasNewSession { Task { await updateSessionTokens() } }
+    }
+
+    /// 标题会在会话进行中生成或修改，所以每次状态变化都检查。读取是增量的，同一时间只进行一次。
+    func updateTitles() {
+        guard titleTask == nil else {
+            needsTitles = true
+            return
+        }
+        let sessions = live.sessions
+        let sources = Dictionary(uniqueKeysWithValues: providers.compactMap { item in item.titles.map { (item.id, $0) } })
+        titleTask = Task {
+            var result: [LiveSession.ID: String] = [:]
+            for session in sessions {
+                result[session.id] = await sources[session.id.provider]?.title(
+                    of: session.id.sessionID, log: session.logPath.map { URL(filePath: $0) })
+            }
+            if titles != result { titles = result }
+            titleTask = nil
+            if needsTitles {
+                needsTitles = false
+                updateTitles()
+            }
+        }
+    }
+
+    /// 用量页显示时调用，返回后不再更新。
+    func observeUsage() async {
+        usageViewers += 1
+        defer { usageViewers -= 1 }
+        await updateReport()
+        // 视图消失时任务会被取消
+        while !Task.isCancelled { try? await Task.sleep(for: .seconds(3600)) }
+    }
+
+    /// 工具、日期或时区已经变化时返回 nil，不显示旧的统计。
+    func report(now: Date) -> UsageReport? {
+        report.flatMap { $0.isValid(providers: enabledProviders, now: now) ? $0 : nil }
+    }
+
+    private var enabledProviders: [ProviderID] {
+        providers.map(\.id).filter { !settings.disabledProviders.contains($0) }
+    }
+
+    /// 打开面板时提前读取，切换到用量页时高度就能一次到位。
+    func preloadReport() {
+        guard report(now: Date()) == nil else { return }
+        Task { await updateReport(force: true) }
+    }
+
+    private func updateReport(force: Bool = false) async {
+        guard force || usageViewers > 0, let store else { return }
+        let enabled = enabledProviders, calendar = Calendar.local
+        do {
+            let rows = try await store.dailyUsage(providers: enabled)
+            // 查询期间设置或时区变了，结果作废。变化的一方会再次触发查询
+            guard enabled == enabledProviders, calendar == .local else { return }
+            let result = UsageReport(rows, providers: enabled, now: Date(), calendar: calendar)
+            if report != result { report = result }
+        } catch {
+            report = nil
+            problem = "无法读取用量：\(error)"
+        }
+    }
+
+    private func updateSessionTokens() async {
+        guard let store, let tokens = try? await store.sessionTokens(live.sessions.map(\.id)) else { return }
+        if sessionTokens != tokens { sessionTokens = tokens }
     }
 
     private func scanFinished(_ result: Result<ScanReport, any Error>, unreadable: Int) {
@@ -175,15 +269,19 @@ final class AppModel {
                 try? await Task.sleep(for: .seconds(1))
                 costTask = nil
                 await updateCost()
+                await updateSessionTokens()
+                // 只写入标题时，会话状态没有变化，不会触发上面的更新
+                updateTitles()
             }
         }
     }
 
     private func updateCost() async {
+        await updateReport()
         guard let store else { return }
-        let today = Calendar.current.startOfDay(for: Date())
+        let today = Calendar.local.startOfDay(for: Date())
         // 与面板显示的工具保持一致
-        let enabled = providers.map(\.id).filter { !settings.disabledProviders.contains($0) }
+        let enabled = enabledProviders
         guard !enabled.isEmpty else { return todayCost = nil }
         do {
             todayCost = UsageSummary.total(

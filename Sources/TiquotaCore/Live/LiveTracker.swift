@@ -37,6 +37,8 @@ public struct LiveSession: Sendable, Equatable, Identifiable {
     /// 进入当前状态的时间，界面据此显示“生成中，已 N 秒”
     public let since: Date
     public let rate: LiveRate?
+    /// 会话的日志文件，优先为主会话的。用来读取标题
+    public var logPath: String?
 }
 
 public struct LiveSnapshot: Sendable, Equatable {
@@ -113,7 +115,7 @@ struct LiveTracker {
             now < $0.receivedAt + Self.clearDuration && !excluded.contains($0.session.provider)
         }
         let samplesBySession = Dictionary(grouping: live, by: \.session)
-        let current = activities.values.filter { activity in
+        let current = activities.filter { _, activity in
             guard now < activity.updatedAt + Self.activityTimeout, !excluded.contains(activity.provider) else { return false }
             guard activity.isSubtask,
                   let stopped = stoppedAt[.init(provider: activity.provider, sessionID: activity.sessionID)]
@@ -121,18 +123,21 @@ struct LiveTracker {
             return activity.updatedAt > stopped
         }
         let activitiesBySession = Dictionary(grouping: current) {
-            LiveSession.ID(provider: $0.provider, sessionID: $0.sessionID)
+            LiveSession.ID(provider: $0.value.provider, sessionID: $0.value.sessionID)
         }
         let sessions = Set(samplesBySession.keys).union(activitiesBySession.keys).compactMap { id -> LiveSession? in
             let samples = samplesBySession[id] ?? []
-            let activity = Self.representative(of: activitiesBySession[id] ?? [])
+            let logs = activitiesBySession[id] ?? []
+            let activity = Self.representative(of: logs.map(\.value))
+            // 主会话的排在前面，再按路径排序，保证每次结果相同
+            let log = logs.min { ($0.value.isSubtask ? 1 : 0, $0.key) < ($1.value.isSubtask ? 1 : 0, $1.key) }
             let phase = activity?.phase ?? .idle
             guard phase != .idle || !samples.isEmpty else { return nil }
             let latest = samples.max { $0.receivedAt < $1.receivedAt }
             return LiveSession(
                 id: id, projectPath: activity?.projectPath ?? latest?.projectPath,
                 model: activity?.model ?? latest?.model, phase: phase,
-                since: activity?.since ?? latest?.receivedAt ?? now, rate: rate(of: samples, now: now))
+                since: activity?.since ?? latest?.receivedAt ?? now, rate: rate(of: samples, now: now), logPath: log?.key)
         }
         return LiveSnapshot(rate: rate(of: live, now: now), sessions: sessions.sorted {
             // 活跃的在前；其余按固定顺序，避免列表跳动

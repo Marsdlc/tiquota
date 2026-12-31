@@ -6,6 +6,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private let model = AppModel()
     private var statusItem: StatusItemController?
     private var panel: PanelController?
+    private var island: IslandController?
     private var settingsWindow: NSWindow?
 
     public override init() { super.init() }
@@ -21,12 +22,33 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         NSApp.mainMenu = Self.mainMenu()
         panel = PanelController(model: model, onSettings: { [weak self] in self?.showSettings() })
         statusItem = StatusItemController(model: model, onClick: { [weak self] in self?.statusItemClicked() })
+        island = IslandController(model: model, onSettings: { [weak self] in self?.showSettings() })
+        island?.onVisibilityChange = { [weak self] in self?.updateStatusItem() }
+        island?.statusItemWindow = { [weak self] in self?.statusItem?.button?.window }
+        updateStatusItem()
         panel?.onClose = { [weak self] in self?.statusItem?.button?.highlight(false) }
         Task {
             await model.start()
             #if DEBUG
-            // 开发时自动打开面板，方便截图核对
-            if ProcessInfo.processInfo.environment["TIQUOTA_OPEN_PANEL"] != nil { statusItemClicked() }
+            // 开发时自动打开面板并固定，方便截图核对：panel 为菜单栏面板，其他值为灵动岛
+            switch ProcessInfo.processInfo.environment["TIQUOTA_OPEN_PANEL"] {
+            case nil: break
+            case "panel": if let button = statusItem?.button { panel?.open(below: button) }
+            case let page?:
+                island?.state.board.isPinned = true
+                island?.expand()
+                // 用逗号分隔多个页面时依次切换，用来检查动画。“close”表示收起，“open”表示重新展开
+                for (index, name) in page.split(separator: ",").enumerated() {
+                    if index > 0 { try? await Task.sleep(for: .seconds(2)) }
+                    FileHandle.standardError.write(Data("TIQUOTA_PAGE \(index) \(name)\n".utf8))
+                    switch name {
+                    case "close": island?.close()
+                    case "open": island?.expand()
+                    case "sessions": island?.state.board.page = .sessions
+                    default: island?.state.board.page = .usage(model.providers.first { $0.id.rawValue == name }?.id)
+                    }
+                }
+            }
             #endif
         }
     }
@@ -37,8 +59,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         return false
     }
 
+    private func updateStatusItem() {
+        statusItem?.isIconOnly = island?.isVisible == true
+    }
+
     private func statusItemClicked() {
         guard let button = statusItem?.button, let panel else { return }
+        // 图标和刘海在同一块屏幕上时，直接展开灵动岛
+        if NSApp.currentEvent?.type != .rightMouseDown, let island, let screen = island.screen,
+           button.window?.screen == screen {
+            panel.close()
+            return island.toggle()
+        }
         let wasOpen = panel.isOpen
         panel.close()
         if NSApp.currentEvent?.type == .rightMouseDown { return showMenu(from: button) }

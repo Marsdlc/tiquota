@@ -11,20 +11,17 @@ struct PanelContent: Equatable {
     }
 
     struct Cell: Equatable {
-        /// nil 表示未知
+        /// 已用百分比，nil 表示未知。界面上显示的是剩余
         let percent: Double?
-        /// 重置倒计时；窗口不是标准的 5 小时或每周时，带上窗口名称
+        /// 窗口名称，例如“5 小时”“每周”
+        let name: String
+        /// 重置倒计时，例如“2 小时 46 分”
         let note: String
-        let help: String
+        var help: String
+        /// 数据已经过时，应变淡显示
+        var isStale = false
         var level: Level { percent.map(Level.init(percent:)) ?? .normal }
-
-        var badge: String? {
-            switch level {
-            case .normal: nil
-            case .warning: "接近上限"
-            case .critical: percent.map { $0 >= 100 } == true ? "已用完" : "即将用完"
-            }
-        }
+        var remaining: Double? { percent.map { 100 - $0 } }
     }
 
     /// 一行额度：左边是当天内重置的窗口，右边是更长的窗口。
@@ -41,7 +38,9 @@ struct PanelContent: Equatable {
         /// 采集时间，例如“12 分钟前”。同一家有多行时只在第一行显示
         var staleNote: String?
         var help: String
-        var maximum: Double? { [short?.percent, long?.percent].compactMap { $0 }.max() }
+        var cells: [Cell] { [short, long].compactMap { $0 } }
+        /// 最紧张的一个窗口
+        var tightest: Cell? { cells.filter { $0.percent != nil }.max { $0.percent! < $1.percent! } }
     }
 
     /// 没有额度可以显示时的说明。
@@ -66,32 +65,98 @@ struct PanelContent: Equatable {
 
     struct Session: Equatable, Identifiable {
         let id: LiveSession.ID
-        let project: String
-        let status: String
+        let phase: SessionPhase
+        /// 会话标题，没有时使用项目名
+        let title: String
+        /// 标题已经是项目名时为 nil
+        let project: String?
+        let model: String?
+        let elapsed: String?
         let rate: String?
-        let isDimmed: Bool
+        let isRateActive: Bool
+        let tokens: String?
         let help: String
+
+        var status: String { phase.title }
     }
 
-    static let maximumSessions = 4
+    static let maximumSessions = 5
 
     var items: [Item] = []
+    /// 最紧张的额度，显示在左上角
+    var tightest: Cell?
     var sessions: [Session] = []
     var hiddenSessions = 0
     var cost = "—"
     var costHelp = ""
     /// 统计不完整时的说明
     var costWarning: String?
+    /// 数据库无法使用时的说明
+    var usageProblem: String?
     var updateNote = ""
     var isRefreshing = false
+    /// 全部会话的数量和状态，例如“3 个会话”“1 生成中 · 1 执行工具”
+    var sessionCount = ""
+    var sessionStates = ""
 
-    var showsColumnTitles: Bool { items.contains { if case .row = $0 { true } else { false } } }
+    func rows(of provider: ProviderID) -> [Row] {
+        items.compactMap { if case .row(let row) = $0, row.provider == provider { row } else { nil } }
+    }
+
+    func notice(of provider: ProviderID) -> Notice? {
+        items.lazy.compactMap { if case .notice(let notice) = $0, notice.provider == provider { notice } else { nil } }.first
+    }
+}
+
+extension SessionPhase {
+    var title: String {
+        switch self {
+        case .generating: "生成中"
+        case .runningTool: "执行工具"
+        case .idle: "空闲"
+        }
+    }
+}
+
+/// 灵动岛收起时，刘海两侧显示的内容。没有需要显示的内容时，只剩下刘海本身。
+struct WingContent: Equatable {
+    enum Symbol: Equatable {
+        case phase(SessionPhase)
+        /// 剩余额度，0–1
+        case quota(Double)
+    }
+
+    let symbol: Symbol
+    let left: String
+    let right: String
+    var isLeftCritical = false
+    var isRightCritical = false
+    /// 额度数据已经过时
+    var isStale = false
+    /// 正在计时，需要每秒更新
+    var isCounting = false
+
+    func with(right: String, isCounting: Bool = false) -> WingContent {
+        WingContent(
+            symbol: symbol, left: left, right: right, isLeftCritical: isLeftCritical,
+            isRightCritical: isRightCritical, isStale: isStale, isCounting: isCounting)
+    }
+}
+
+struct ProviderInfo: Equatable, Identifiable {
+    let id: ProviderID
+    let name: String
+    let command: String
+    /// 能否统计本地用量
+    var hasUsage = true
 }
 
 /// 菜单栏项的内容。
 struct MenuBarContent: Equatable {
-    /// 最紧张的额度，例如 `78%`
+    /// 最紧张的剩余额度，例如 `22%`
     var percent: String?
+    /// 额度数据已经过时，应变灰
+    var isStale = false
     /// 图标里两条进度的长度，0–1
     var bars: [Double] = [0, 0]
     /// 速率，或者“生成中 23 秒”
@@ -104,16 +169,18 @@ struct MenuBarContent: Equatable {
 
 /// 生成显示内容所需的全部数据。
 struct DisplayInput {
-    var providers: [(id: ProviderID, name: String, command: String)] = []
+    var providers: [ProviderInfo] = []
     var states: [ProviderID: QuotaState] = [:]
     var live = LiveSnapshot.empty
+    var titles: [LiveSession.ID: String] = [:]
+    var sessionTokens: [LiveSession.ID: Int] = [:]
     var todayCost: UsageSummary?
     var problem: String?
     var unreadableFiles = 0
     var settings = AppSettings()
     var now = Date()
 
-    private var enabled: [(id: ProviderID, name: String, command: String)] {
+    var enabled: [ProviderInfo] {
         providers.filter { !settings.disabledProviders.contains($0.id) }
     }
 
@@ -122,16 +189,59 @@ struct DisplayInput {
         enabled.flatMap { states[$0.id]?.snapshot?.windows ?? [] }.compactMap(\.resetsAt).filter { $0 > now }.min()
     }
 
+    /// 最紧张的一个窗口，说明里带上工具名称和数据的采集情况。
+    private var tightest: PanelContent.Cell? {
+        let candidates = allRows.compactMap { row in row.tightest.map { (row, $0) } }
+        guard let (row, cell) = candidates.max(by: { $0.1.percent! < $1.1.percent! }) else { return nil }
+        var result = cell
+        result.isStale = row.isStale
+        let name = [row.prefix, row.title].compactMap { $0 }.joined(separator: " · ")
+        result.help = [name, cell.help, row.help].filter { !$0.isEmpty }.joined(separator: "\n")
+        return result
+    }
+
+    private var allRows: [PanelContent.Row] {
+        enabled.flatMap { provider in
+            states[provider.id].flatMap { state in
+                state.snapshot.map { rows($0, provider: provider, state: state) }
+            } ?? []
+        }
+    }
+
+    // MARK: - 灵动岛两侧
+
+    func wings() -> WingContent? {
+        let critical = tightest.flatMap { $0.level == .critical ? $0 : nil }
+        let generating = live.sessions.filter { $0.phase == .generating }
+        let working = live.sessions.filter { $0.phase != .idle }
+        guard let phase = generating.isEmpty ? working.first?.phase : .generating else {
+            return critical.map {
+                WingContent(
+                    symbol: .quota($0.remaining! / 100), left: DisplayText.percent($0.remaining), right: $0.note,
+                    isLeftCritical: true, isRightCritical: true, isStale: $0.isStale)
+            }
+        }
+        // 工作时额度快用完，用百分比替换状态文字
+        let left = critical.map { DisplayText.percent($0.remaining) } ?? (phase == .generating ? "生成中" : "工具")
+        var content = WingContent(symbol: .phase(phase), left: left, right: "", isLeftCritical: critical != nil, isStale: critical?.isStale == true)
+        if settings.showsRateInMenuBar, let rate = live.rate, rate.isActive {
+            content = content.with(right: DisplayText.rate(rate, unit: settings.rateUnit))
+        } else if working.count > 1, generating.isEmpty {
+            content = content.with(right: "\(working.count) 个会话")
+        } else if let since = (generating.isEmpty ? working : generating).map(\.since).min() {
+            content = content.with(right: DisplayText.elapsed(since: since, now: now), isCounting: true)
+        }
+        return content
+    }
+
     // MARK: - 菜单栏
 
     func menuBar() -> MenuBarContent {
         var content = MenuBarContent()
-        let rows = enabled.flatMap { provider in
-            states[provider.id]?.snapshot.map { self.rows($0, provider: provider, state: states[provider.id]!) } ?? []
-        }
-        if let tightest = rows.filter({ $0.maximum != nil }).max(by: { $0.maximum! < $1.maximum! }) {
-            content.percent = DisplayText.percent(tightest.maximum)
-            content.bars = [tightest.short, tightest.long].map { ($0?.percent ?? 0) / 100 }
+        if let row = allRows.filter({ $0.tightest != nil }).max(by: { $0.tightest!.percent! < $1.tightest!.percent! }) {
+            content.percent = DisplayText.percent(row.tightest?.remaining)
+            content.isStale = row.isStale
+            content.bars = [row.short, row.long].map { ($0?.remaining ?? 0) / 100 }
         }
         guard settings.showsRateInMenuBar else { return content }
         // 速率只在响应完成时才有新值。过期后不再挂着旧数字，改为显示正在生成多久
@@ -160,18 +270,30 @@ struct DisplayInput {
             }
         }
 
+        content.tightest = tightest
+
         let names = Dictionary(uniqueKeysWithValues: enabled.map { ($0.id, $0.name) })
         let sessions = live.sessions.filter { names[$0.id.provider] != nil }
         content.sessions = sessions.prefix(PanelContent.maximumSessions).map { session($0, name: names[$0.id.provider]!) }
         content.hiddenSessions = max(0, sessions.count - PanelContent.maximumSessions)
+        content.sessionCount = sessions.isEmpty ? "没有进行中的会话" : "\(sessions.count) 个会话"
+        content.sessionStates = [SessionPhase.generating, .runningTool].compactMap { phase in
+            let count = sessions.filter { $0.phase == phase }.count
+            return count > 0 ? "\(count) \(phase.title)" : nil
+        }.joined(separator: " · ")
 
+        content.usageProblem = problem
         if let problem {
             content.cost = "—"
             content.costHelp = problem
         } else {
-            content.cost = DisplayText.money(todayCost?.usd ?? 0)
-            content.costHelp = "按 API 价格折算，不是订阅的实际扣费"
-            if let count = todayCost?.unpricedRequests, count > 0 { content.costHelp += "\n另有 \(count) 次请求未定价，没有计入" }
+            var total = UsageTotal()
+            if let todayCost {
+                (total.usd, total.requests, total.unpricedRequests) =
+                    (todayCost.usd, todayCost.requests, todayCost.unpricedRequests)
+            }
+            content.cost = total.cost
+            content.costHelp = total.costHelp
         }
 
         if unreadableFiles > 0 { content.costWarning = "有 \(unreadableFiles) 个日志文件无法读取，统计不完整" }
@@ -192,7 +314,7 @@ struct DisplayInput {
     }
 
     private func rows(
-        _ snapshot: QuotaSnapshot, provider: (id: ProviderID, name: String, command: String), state: QuotaState
+        _ snapshot: QuotaSnapshot, provider: ProviderInfo, state: QuotaState
     ) -> [PanelContent.Row] {
         var groups: [String?] = []
         for window in snapshot.windows where !groups.contains(window.group) { groups.append(window.group) }
@@ -212,23 +334,22 @@ struct DisplayInput {
                 result.append(PanelContent.Row(
                     id: "\(provider.id)-\(group ?? "")-\(index)", provider: provider.id,
                     prefix: title == provider.name ? nil : provider.name, title: title,
-                    short: left.map { cell($0, standard: 5 * 3600) }, long: right.map { cell($0, standard: 7 * 86_400) },
+                    short: left.map(cell), long: right.map(cell),
                     isStale: stale != nil, staleNote: result.isEmpty ? stale : nil, help: help(state)))
             }
         }
         return result
     }
 
-    private func cell(_ window: QuotaWindow, standard: TimeInterval) -> PanelContent.Cell {
+    private func cell(_ window: QuotaWindow) -> PanelContent.Cell {
         // 已经过了重置时间，手上的百分比属于上一个周期。新的用量还不知道，不能当成 0
         let isExpired = window.resetsAt.map { $0 <= now } ?? false
         let countdown = isExpired
             ? "已重置，待更新" : window.resetsAt.map { DisplayText.countdown(to: $0, now: now) } ?? ""
         // 附加窗口的名称已经写在标题里，这里只留“·”之前的部分
         let name = window.label.components(separatedBy: " · ")[0]
-        let note = window.duration == standard ? countdown : [name, countdown].filter { !$0.isEmpty }.joined(separator: " · ")
         let help = window.resetsAt.map { "\(name)额度，\($0.formatted(DisplayText.dateStyle)) 重置" } ?? "\(name)额度"
-        return PanelContent.Cell(percent: isExpired ? nil : window.usedPercent, note: note, help: help)
+        return PanelContent.Cell(percent: isExpired ? nil : window.usedPercent, name: name, note: countdown, help: help)
     }
 
     /// 查询失败，或者数据明显比刷新间隔旧，都要标出采集时间。
@@ -250,7 +371,7 @@ struct DisplayInput {
     }
 
     private func notice(
-        for state: QuotaState, provider: (id: ProviderID, name: String, command: String)
+        for state: QuotaState, provider: ProviderInfo
     ) -> PanelContent.Notice {
         var opensSettings = false
         let text: String
@@ -265,18 +386,16 @@ struct DisplayInput {
     }
 
     private func session(_ session: LiveSession, name: String) -> PanelContent.Session {
-        let elapsed = DisplayText.elapsed(since: session.since, now: now)
-        let status = switch session.phase {
-        case .generating: "生成中 \(elapsed)"
-        case .runningTool: "执行工具 \(elapsed)"
-        case .idle: "空闲"
-        }
-        let project = session.projectPath.map { URL(filePath: $0).lastPathComponent } ?? "未知项目"
+        let project = session.projectPath.map { URL(filePath: $0).lastPathComponent }
+        let title = titles[session.id]
         return PanelContent.Session(
-            id: session.id, project: project, status: status,
+            id: session.id, phase: session.phase, title: title ?? project ?? "未知项目",
+            project: title == nil ? nil : project, model: session.model.map(DisplayText.modelName),
+            elapsed: session.phase == .idle ? nil : DisplayText.elapsed(since: session.since, now: now),
             rate: session.rate.map { DisplayText.rate($0, unit: settings.rateUnit) },
-            isDimmed: session.phase == .idle || session.rate?.isActive == false,
-            help: [name, session.model, session.projectPath].compactMap { $0 }.joined(separator: "\n"))
+            isRateActive: session.rate?.isActive == true,
+            tokens: sessionTokens[session.id].map { DisplayText.tokens($0) + " tok" },
+            help: [title, name, session.model, session.projectPath].compactMap { $0 }.joined(separator: "\n"))
     }
 }
 
@@ -285,11 +404,29 @@ enum DisplayText {
     static let dateStyle = Date.FormatStyle(locale: Locale(identifier: "zh_CN"))
         .month(.defaultDigits).day().hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)
 
-    static func percent(_ value: Double?) -> String {
+    /// 与剩余百分比对应的已用百分比。由显示出来的剩余值推算，两个数字相加才会是 100%。
+    static func used(remaining: Double?) -> String? {
+        guard let remaining else { return nil }
+        let text = percent(remaining)
+        return text == "<1%" ? ">99%" : Int(text.dropLast()).map { "\(100 - $0)%" }
+    }
+
+    /// 例如“12月30日”
+    static func date(_ date: Date) -> String {
+        let parts = Calendar.local.dateComponents([.month, .day], from: date)
+        return "\(parts.month ?? 0)月\(parts.day ?? 0)日"
+    }
+
+    /// - Parameter rounded: 占比用四舍五入；额度不能进位，否则会显示成比实际更多
+    static func percent(_ value: Double?, rounded: Bool = false) -> String {
         guard let value else { return "—" }
-        // 不能四舍五入成 100%，也不能把很小的用量显示成 0%
-        if value > 0, value < 1 { return "<1%" }
-        return "\(Int(value))%"
+        if rounded { return value > 0 && value < 0.5 ? "<1%" : "\(Int(value.rounded()))%" }
+        // 不能四舍五入成 100%，也不能把很小的用量显示成 0%。
+        // 换算会带来极小的误差，例如 42 变成 41.99999999999999，先修正再取整
+        let nearest = value.rounded()
+        let exact = abs(value - nearest) < 1e-6 ? nearest : value
+        if exact > 0, exact < 1 { return "<1%" }
+        return "\(Int(exact))%"
     }
 
     static func countdown(to date: Date, now: Date) -> String {
@@ -297,12 +434,12 @@ enum DisplayText {
         if seconds <= 0 { return "已重置" }
         let minutes = Int(seconds / 60)
         switch minutes {
-        case 0: return "不到 1 分钟"
-        case ..<60: return "\(minutes) 分后"
+        case 0: return "不到 1 分"
+        case ..<60: return "\(minutes) 分"
         case ..<1440:
             let rest = minutes % 60
-            return "\(minutes / 60) 小时" + (rest > 0 ? " \(rest) 分后" : "后")
-        default: return "\(minutes / 1440) 天后"
+            return "\(minutes / 60) 小时" + (rest > 0 ? " \(rest) 分" : "")
+        default: return "\(minutes / 1440) 天"
         }
     }
 
@@ -336,6 +473,28 @@ enum DisplayText {
                 : value >= 1e4 ? String(format: "%.0fK", value / 1e3) : "\(Int(value.rounded()))"
             return text + " tok/min"
         }
+    }
+
+    static func tokens(_ count: Int) -> String {
+        let value = Double(count)
+        // 按进位后的结果选单位，避免出现 1000.0K
+        switch value {
+        case ..<1000: return "\(count)"
+        case ..<999_500: return value < 99_950 ? String(format: "%.1fK", value / 1e3) : String(format: "%.0fK", value / 1e3)
+        case ..<999_950_000: return String(format: "%.1fM", value / 1e6)
+        default: return String(format: "%.2fB", value / 1e9)
+        }
+    }
+
+    /// `claude-opus-5-6` → `Opus 5.6`，`gpt-6.3-astra` → `GPT-6.3 Astra`。认不出的保持原样。
+    static func modelName(_ id: String) -> String {
+        if let match = id.wholeMatch(of: /claude-([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?(?:-\d{8})?(?:\[\w+\])?/) {
+            return match.1.capitalized + " \(match.2)" + (match.3.map { ".\($0)" } ?? "")
+        }
+        if let match = id.wholeMatch(of: /gpt-([\d.]+)((?:-[a-z]+)*)/) {
+            return "GPT-\(match.1)" + match.2.replacing("-", with: " ").capitalized
+        }
+        return id
     }
 
     /// `Claude and GPT models` → `Claude/GPT`

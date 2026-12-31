@@ -34,6 +34,34 @@ private func withDirectory(_ body: (URL) async throws -> Void) async throws {
             replacing: replacing)
     }
 
+    @Test func 按天和按会话汇总() async throws {
+        try await withDirectory { directory in
+            let store = try UsageStore(url: directory.appending(path: "db.sqlite"))
+            try await commit(store, "/a", [
+                event("1", at: 0), event("2", at: 60), event("3", session: "s2", at: 2 * 86_400),
+            ])
+            let days = try await store.dailyUsage(providers: [sample])
+            #expect(days.map(\.tokens.total) == [220, 110] && days.map(\.usd) == [2, 1])
+            #expect(days.allSatisfy { $0.day.count == 10 && $0.provider == sample })
+            #expect(days.map(\.requests) == [2, 1])
+            // 午夜前的最后一瞬仍属于当天
+            let midnight = Calendar.current.startOfDay(for: start + 10 * 86_400)
+            try await commit(store, "/b", [event("late", session: "s3", at: midnight.timeIntervalSince(start) - 0.0001)], usd: nil)
+            let late = try #require(try await store.dailyUsage(providers: [sample]).last)
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = .current
+            #expect(Int(late.day.suffix(2)) == calendar.component(.day, from: midnight - 1))
+            #expect(late.requests == 1 && late.unpricedRequests == 1)
+            #expect(try await store.dailyUsage(providers: []).isEmpty)
+            #expect(try await store.dailyUsage(providers: [ProviderID(rawValue: "x")]).isEmpty)
+            let id = LiveSession.ID(provider: sample, sessionID: "s1")
+            // 会话 ID 相同但工具不同的，不能算在一起
+            let other = LiveSession.ID(provider: ProviderID(rawValue: "x"), sessionID: "s2")
+            #expect(try await store.sessionTokens([id, other]) == [id: 220])
+            #expect(try await store.sessionTokens([]).isEmpty)
+        }
+    }
+
     @Test func 重复写入结果不变且重启后可读取() async throws {
         try await withDirectory { directory in
             let url = directory.appending(path: "sub/db.sqlite")

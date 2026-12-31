@@ -11,7 +11,7 @@ struct SettingsView: View {
             GeneralSettings(model: model).tabItem { Label("通用", systemImage: "gearshape") }
             ProviderSettings(model: model).tabItem { Label("工具", systemImage: "terminal") }
         }
-        .frame(width: 460, height: 380)
+        .frame(width: 460, height: 420)
     }
 }
 
@@ -27,8 +27,12 @@ private struct GeneralSettings: View {
                     ForEach(RefreshInterval.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
             }
+            Section("灵动岛") {
+                Toggle("鼠标移到刘海时自动展开", isOn: $model.settings.expandsOnHover)
+                Text("关闭后，点击刘海展开。没有刘海的屏幕使用菜单栏图标。").font(.caption).foregroundStyle(.secondary)
+            }
             Section("速率") {
-                Toggle("在菜单栏显示速率", isOn: $model.settings.showsRateInMenuBar)
+                Toggle("在刘海旁或菜单栏显示速率", isOn: $model.settings.showsRateInMenuBar)
                 Picker("单位", selection: $model.settings.rateUnit) {
                     ForEach(RateUnit.allCases, id: \.self) { Text($0.title).tag($0) }
                 }

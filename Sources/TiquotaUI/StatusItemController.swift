@@ -1,19 +1,20 @@
 import AppKit
 import Observation
 
-/// 菜单栏项：图标、最紧张的额度和当前速率。
+/// 菜单栏项。有灵动岛时只显示图标，否则加上最紧张的剩余额度和当前速率。
 @MainActor
 final class StatusItemController {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let model: AppModel
     private let onClick: () -> Void
-    private var shown: MenuBarContent?
+    private var shown: (content: MenuBarContent, isIconOnly: Bool)?
     private var pending: Task<Void, Never>?
     private var lastUpdate = ContinuousClock.now - .seconds(1)
     private var resetTimer: Task<Void, Never>?
     private var countTimer: Task<Void, Never>?
 
     var button: NSStatusBarButton? { item.button }
+    var isIconOnly = false { didSet { if isIconOnly != oldValue { update() } } }
 
     init(model: AppModel, onClick: @escaping () -> Void) {
         self.model = model
@@ -21,7 +22,6 @@ final class StatusItemController {
         item.button?.target = self
         item.button?.action = #selector(clicked)
         item.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
-        item.button?.imagePosition = .imageLeading
         update()
     }
 
@@ -35,19 +35,25 @@ final class StatusItemController {
             Task { @MainActor in self?.scheduleUpdate() }
         }
         scheduleReset(at: input.nextReset)
-        let content = input.menuBar()
+        var content = input.menuBar()
+        if isIconOnly { (content.rate, content.isCounting) = (nil, false) }
         countTimer?.cancel()
         countTimer = content.isCounting ? Task { [weak self] in
             try? await Task.sleep(for: .seconds(1))
             guard !Task.isCancelled else { return }
             self?.scheduleUpdate()
         } : nil
-        guard content != shown else { return }
-        shown = content
+        guard content != shown?.content || isIconOnly != shown?.isIconOnly else { return }
+        shown = (content, isIconOnly)
         guard let button = item.button else { return }
         button.image = Self.icon(content.bars)
-        button.attributedTitle = Self.title(content)
-        button.setAccessibilityLabel(["Tiquota", content.percent.map { "额度已用 \($0)" }, content.rate]
+        button.attributedTitle = isIconOnly ? NSAttributedString() : Self.title(content)
+        button.imagePosition = isIconOnly ? .imageOnly : .imageLeading
+        // 只有图标时也能看出数据是否可靠
+        button.appearsDisabled = isIconOnly && content.isStale
+        button.setAccessibilityLabel([
+            "Tiquota", content.percent.map { "额度剩余 \($0)" + (content.isStale ? "，数据已过时" : "") }, content.rate,
+        ]
             .compactMap { $0 }.joined(separator: "，"))
     }
 
@@ -79,7 +85,9 @@ final class StatusItemController {
         let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         let title = NSMutableAttributedString()
         if let percent = content.percent {
-            title.append(NSAttributedString(string: " " + percent, attributes: [.font: font]))
+            var attributes: [NSAttributedString.Key: Any] = [.font: font]
+            if content.isStale { attributes[.foregroundColor] = NSColor.secondaryLabelColor }
+            title.append(NSAttributedString(string: " " + percent, attributes: attributes))
         }
         if let rate = content.rate {
             var attributes: [NSAttributedString.Key: Any] = [.font: font]
@@ -90,7 +98,7 @@ final class StatusItemController {
         return title
     }
 
-    /// 两条横向进度，对应最紧张那一家的 5 小时和每周额度。
+    /// 两条横向进度，对应最紧张那一家 5 小时和每周的剩余额度。
     static func icon(_ bars: [Double]) -> NSImage {
         let size = NSSize(width: 16, height: 12)
         let image = NSImage(size: size, flipped: true) { _ in

@@ -23,10 +23,13 @@ public struct PricedEvent: Sendable {
 public enum UsageGrouping: String, Sendable, CaseIterable {
     case day, provider, model, project, session
 
+    /// 时间按 UTC 保存，按本地时区的自然日统计。
+    /// 先去掉小数部分：SQLite 会四舍五入到毫秒，午夜前的最后一瞬会被算到第二天。
+    fileprivate static let localDay = "date(CAST(ended_at AS INTEGER), 'unixepoch', 'localtime')"
+
     fileprivate var expression: String {
         switch self {
-        // 时间按 UTC 保存，按本地时区的自然日统计
-        case .day: "date(ended_at, 'unixepoch', 'localtime')"
+        case .day: Self.localDay
         case .provider: "provider"
         case .model: "model"
         case .project: "coalesce(project, '')"
@@ -56,6 +59,29 @@ public struct UsageSummary: Sendable, Equatable {
             requests: rows.reduce(0) { $0 + $1.requests }, tokens: rows.reduce(TokenCounts()) { $0 + $1.tokens },
             usd: rows.reduce(0) { $0 + $1.usd }, unpricedRequests: rows.reduce(0) { $0 + $1.unpricedRequests },
             lastUsedAt: rows.map(\.lastUsedAt).max() ?? first.lastUsedAt)
+    }
+}
+
+/// 一家工具在一个自然日的用量。
+public struct DailyUsage: Sendable, Equatable {
+    /// 本地时区的日期，例如 `2026-12-31`
+    public let day: String
+    public let provider: ProviderID
+    public let tokens: TokenCounts
+    /// 已定价部分的成本
+    public let usd: Double
+    public let requests: Int
+    public let unpricedRequests: Int
+
+    public init(
+        day: String, provider: ProviderID, tokens: TokenCounts, usd: Double, requests: Int = 1, unpricedRequests: Int = 0
+    ) {
+        self.day = day
+        self.provider = provider
+        self.tokens = tokens
+        self.usd = usd
+        self.requests = requests
+        self.unpricedRequests = unpricedRequests
     }
 }
 
@@ -391,6 +417,36 @@ public actor UsageStore {
                 usd: row.double(3), unpricedRequests: Int(row.int(4)),
                 lastUsedAt: Date(timeIntervalSince1970: row.double(5)))
         }
+    }
+
+    /// 每个自然日、每家工具一行，按日期排列。
+    public func dailyUsage(providers: [ProviderID]) throws -> [DailyUsage] {
+        guard !providers.isEmpty else { return [] }
+        return try database.query("""
+            SELECT \(UsageGrouping.localDay) AS day, provider,
+                sum(input), sum(cache_read), sum(cache_write), sum(cache_write_1h), sum(output), sum(reasoning),
+                total(cost_usd), count(*), sum(cost_usd IS NULL)
+            FROM usage_event WHERE provider IN (\(providers.map { _ in "?" }.joined(separator: ", ")))
+            GROUP BY day, provider ORDER BY day, provider
+            """, providers.map { .text($0.rawValue) }) { row in
+            DailyUsage(
+                day: row.text(0), provider: ProviderID(rawValue: row.text(1)), tokens: Self.tokens(row, from: 2),
+                usd: row.double(8), requests: Int(row.int(9)), unpricedRequests: Int(row.int(10)))
+        }
+    }
+
+    /// 指定会话的累计 token 总量。没有记录的会话不在结果里。
+    public func sessionTokens(_ sessions: [LiveSession.ID]) throws -> [LiveSession.ID: Int] {
+        guard !sessions.isEmpty else { return [:] }
+        let rows = try database.query("""
+            SELECT provider, session_id, sum(input + cache_read + cache_write + cache_write_1h + output)
+            FROM usage_event WHERE session_id IN (\(sessions.map { _ in "?" }.joined(separator: ", ")))
+            GROUP BY provider, session_id
+            """, sessions.map { .text($0.sessionID) }) { row in
+            (LiveSession.ID(provider: ProviderID(rawValue: row.text(0)), sessionID: row.text(1)), Int(row.int(2)))
+        }
+        let wanted = Set(sessions)
+        return Dictionary(rows.filter { wanted.contains($0.0) }, uniquingKeysWith: +)
     }
 
     private static func tokens(_ row: SQLiteDatabase.Row, from index: Int32) -> TokenCounts {
