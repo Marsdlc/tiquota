@@ -299,7 +299,7 @@ private final class SubprocessLoop {
         }
         posix_spawn_file_actions_adddup2(&actions, output[1], 1)
         posix_spawn_file_actions_adddup2(&actions, errors[1], 2)
-        posix_spawn_file_actions_addchdir_np(&actions, request.workingDirectory.path)
+        posix_spawn_file_actions_addchdir(&actions, request.workingDirectory.path)
 
         var attributes: posix_spawnattr_t?
         posix_spawnattr_init(&attributes)

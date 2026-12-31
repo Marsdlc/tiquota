@@ -54,7 +54,8 @@ final class DetailWindowController: NSObject, NSWindowDelegate, NSToolbarDelegat
         toolbar.centeredItemIdentifiers = [Self.pageItem]
         window.toolbar = toolbar
         window.toolbarStyle = .unified
-        let hosting = NSHostingView(rootView: DetailRoot(model: model, window: { [weak window] in window }))
+        let hosting = NSHostingView(rootView: DetailRoot(model: model, window: { [weak window] in window })
+            .environment(\.animatesEntrance, true))
         hosting.sizingOptions = []
         window.contentView = hosting
         window.center()
@@ -104,8 +105,8 @@ struct DetailRoot: View {
     var body: some View {
         Group {
             switch model.page {
-            case .details: DetailPageView(model: model, window: window)
-            case .prices: PricePageView(model: model)
+            case .details: DetailPageView(model: model, window: window).entrance()
+            case .prices: PricePageView(model: model).entrance()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -137,7 +138,7 @@ private struct DetailPageView: View {
                     .padding(.bottom, 14)
                 }
                 // 切换范围后、读取完成前，旧内容变淡且不能操作
-                .opacity(model.content == nil ? 0.45 : 1).disabled(model.content == nil)
+                .opacity(model.content == nil ? 0.45 : 1).motion(value: model.content == nil).disabled(model.content == nil)
             } else {
                 Text(model.error ?? model.app.problem ?? "正在读取用量…").foregroundStyle(.dimmed)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -258,7 +259,8 @@ private struct FilterMenu<Value: Hashable>: View {
             }
             .font(.system(size: 11.5, weight: .medium)).fixedSize()
             .padding(.leading, 12).padding(.trailing, 10).frame(height: 24)
-            .background(.white.opacity(selection == nil ? 0.1 : 0.27), in: Capsule())
+            .background(.white.opacity(selection == nil ? 0.1 : 0.12), in: Capsule())
+            .overlay(Capsule().strokeBorder(EdgeHighlight.gradient.opacity(selection == nil ? 0 : 1.4), lineWidth: 0.8))
             .contentShape(Capsule())
         }
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
@@ -313,6 +315,7 @@ private struct DetailChart: View {
             GeometryReader { geometry in
                 let width = geometry.size.width - Self.axisWidth
                 chart(buckets, shown)
+                    .id(metric).transition(.opacity).motion(value: metric)
                     .contentShape(Rectangle())
                     .onContinuousHover { phase in
                         guard case .active(let point) = phase, width > 0, point.x < width else { return hovered = nil }
@@ -353,7 +356,7 @@ private struct DetailChart: View {
             let width = size.width - Self.axisWidth, top: CGFloat = 6, height = Self.height - top
             func label(_ text: String, _ point: CGPoint, _ anchor: UnitPoint) {
                 context.draw(
-                    Text(text).font(.system(size: 9.5)).foregroundStyle(.white.opacity(0.7)), at: point, anchor: anchor)
+                    Text(text).font(.system(size: 9.5)).foregroundStyle(.dimmed), at: point, anchor: anchor)
             }
             if sums.contains(where: { $0 > 0 }) {
                 for tick in scale.ticks {
@@ -492,7 +495,7 @@ private struct DetailTableView: View {
                                     Image(systemName: model.sort.isDescending ? "arrow.down" : "arrow.up").font(.system(size: 8, weight: .bold))
                                 }
                             }
-                            .foregroundStyle(.white.opacity(model.sort.column == column ? 1 : 0.74))
+                            .foregroundStyle(model.sort.column == column ? .white : .dimmed)
                             .frame(maxWidth: .infinity, alignment: .trailing).frame(height: 24).contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)

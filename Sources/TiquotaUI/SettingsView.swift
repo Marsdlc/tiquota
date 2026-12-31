@@ -14,7 +14,7 @@ struct SettingsView: View {
 
     var body: some View {
         ScrollView(.vertical) {
-            SettingsPage(model: model, notifier: notifier, tab: state.tab)
+            SettingsPage(model: model, notifier: notifier, tab: state.tab).entrance().id(state.tab)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { onHeight($0) }
         }
         .scrollBounceBehavior(.basedOnSize)

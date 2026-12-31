@@ -80,7 +80,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
             model: model, notifier: notifier, state: state, onHeight: { [weak self] in
                 self?.contentHeight = $0
                 self?.updateSize()
-            }))
+            })
+            .environment(\.animatesEntrance, true))
         hosting.sizingOptions = []
         window.contentView = hosting
         // 先量好高度，打开时就是正确的大小

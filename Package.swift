@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "Tiquota",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v26)],
     targets: [
         // zstd 解码器，只包含解压
         .target(name: "CZstd", exclude: ["LICENSE", "zstddeclib.inc"]),

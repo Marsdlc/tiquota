@@ -431,17 +431,20 @@ private struct IslandRoot: View {
                 .scrollBounceBehavior(.basedOnSize)
                 .frame(width: NotchGeometry.expandedWidth, height: size.height)
                 // 收起时先淡出面板，再淡入两侧的文字，避免叠在一起
-                .transition(.asymmetric(insertion: .opacity, removal: .opacity.animation(.easeOut(duration: 0.14))))
+                .transition(reduceMotion ? .identity : .asymmetric(
+                    insertion: .opacity, removal: .opacity.animation(.easeOut(duration: 0.14))))
             } else if let alert = state.alert, let notch = state.geometry?.notch {
                 AlertBanner(content: alert).padding(.top, notch.height)
-                    .transition(.asymmetric(insertion: .opacity, removal: .opacity.animation(.easeOut(duration: 0.14))))
+                    .transition(reduceMotion ? .identity : .asymmetric(
+                        insertion: .opacity, removal: .opacity.animation(.easeOut(duration: 0.14))))
             } else if let wings, let notch = state.geometry?.notch {
                 WingsView(content: wings, notchWidth: notch.width, isLeftOnly: isLeftOnly)
-                    .transition(.asymmetric(
+                    .transition(reduceMotion ? .identity : .asymmetric(
                         insertion: .opacity.animation(.easeIn(duration: 0.16).delay(0.16)),
                         removal: .opacity.animation(.easeOut(duration: 0.08))))
             }
         }
+        .environment(\.animatesEntrance, true)
         .frame(width: size.width, height: size.height, alignment: .top)
         .background(BoardBackground(shape: shape, isExpanded: state.isExpanded || state.alert != nil))
         .clipShape(shape)
@@ -476,7 +479,8 @@ struct WingsView: View {
             HStack(spacing: 6) {
                 symbol.opacity(isQuotaSymbol && content.isStale ? 0.6 : 1)
                 Text(isLeftOnly ? content.single : content.left).foregroundStyle(content.isLeftCritical ? PanelContent.Level.criticalText : .white)
-                    .opacity(content.isStale ? 0.6 : 1)
+                    // 再淡的话，红色的警示文字会看不清
+                    .opacity(content.isStale ? 0.75 : 1)
                 Spacer(minLength: 0)
             }
             .padding(.leading, 10).padding(.trailing, 2)
@@ -485,7 +489,7 @@ struct WingsView: View {
             if !isLeftOnly {
                 Text(content.right).foregroundStyle(content.isRightCritical ? PanelContent.Level.criticalText : .white)
                     // 右侧只有在显示重置倒计时的时候才属于额度，速率不受影响
-                    .opacity(content.isRightCritical && content.isStale ? 0.6 : 1)
+                    .opacity(content.isRightCritical && content.isStale ? 0.75 : 1)
                     .padding(.leading, 4).padding(.trailing, 11)
                     .frame(width: NotchGeometry.wingWidth, alignment: .trailing)
             }

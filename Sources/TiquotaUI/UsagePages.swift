@@ -47,7 +47,7 @@ struct UsagePage: View {
         return Button { state.page = .usage(id) } label: {
             HStack(spacing: 7) {
                 icon().frame(width: 15, height: 15)
-                Text(title).foregroundStyle(.white.opacity(isSelected ? 1 : 0.72))
+                Text(title).foregroundStyle(.white.opacity(isSelected ? 1 : 0.78))
             }
         }
         .buttonStyle(PillButtonStyle(isOn: isSelected, height: 28))
@@ -68,6 +68,7 @@ private struct OverviewPage: View {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
                 ForEach(providers) { QuotaTile(content: content, provider: $0, onSettings: onSettings) }
             }
+            .entrance()
             if let report {
                 TitledSection("Token 与等价成本") {
                     HStack(spacing: 8) {
@@ -78,8 +79,9 @@ private struct OverviewPage: View {
                         }
                     }
                 }
-                ShareSection(report: report, providers: providers)
-                ActivitySection(report: report, provider: nil)
+                .entrance(1)
+                ShareSection(report: report, providers: providers).entrance(2)
+                ActivitySection(report: report, provider: nil).entrance(3)
             } else {
                 UsageUnavailable(content: content)
             }
@@ -118,7 +120,6 @@ struct QuotaTile: View {
                         .help(([row.title] + row.cells.map(\.help) + [row.help]).filter { !$0.isEmpty }.joined(separator: "\n"))
                     }
                 }
-                .opacity(rows[0].isStale ? 0.6 : 1)
             }
         }
         .font(.system(size: 11)).foregroundStyle(.white).lineLimit(1)
@@ -138,10 +139,13 @@ struct QuotaTile: View {
     private func rings(_ row: PanelContent.Row, diameter: CGFloat) -> some View {
         ZStack {
             ForEach(Array(row.cells.enumerated()), id: \.offset) { index, cell in
-                QuotaRing(remaining: cell.remaining, level: cell.level, lineWidth: 5, color: cell.color)
+                QuotaRing(remaining: cell.remaining, level: cell.level, lineWidth: 5, gradient: cell.gradient)
                     .padding(CGFloat(index) * 7.5)
             }
-            Text(DisplayText.percent(row.tightest?.remaining))
+            // 过时的数据只把图形变淡，文字改用次要文字的颜色，否则浅色背景下看不清
+            .opacity(row.isStale ? 0.6 : 1)
+            Text(DisplayText.percent(row.tightest?.remaining)).foregroundStyle(row.isStale ? .dimmed : .white)
+                .rollingNumber(DisplayText.percent(row.tightest?.remaining))
                 .font(.system(size: diameter > 60 ? 12.5 : 10.5, weight: .semibold))
         }
         .frame(width: diameter, height: diameter)
@@ -195,13 +199,14 @@ struct ShareSection: View {
                             segment(share, width: widths[index], isFirst: index == 0, isLast: index == shares.count - 1)
                         }
                     }
+                    .motion(value: shares.map(\.fraction))
                 }
                 .frame(height: 36)
                 HStack(spacing: 14) {
                     ForEach(shares) { share in
                         HStack(spacing: 5) {
                             Circle().fill(ProviderIcon.seriesColor(share.id)).frame(width: 7, height: 7)
-                            Text(name(share.id)) + Text("  " + DisplayText.tokens(share.tokens)).foregroundStyle(.dimmed)
+                            Text("\(name(share.id))  \(Text(DisplayText.tokens(share.tokens)).foregroundStyle(.dimmed))")
                         }
                     }
                 }
@@ -217,14 +222,16 @@ struct ShareSection: View {
         let shape = UnevenRoundedRectangle(
             topLeadingRadius: isFirst ? 12 : 4, bottomLeadingRadius: isFirst ? 12 : 4,
             bottomTrailingRadius: isLast ? 12 : 4, topTrailingRadius: isLast ? 12 : 4, style: .continuous)
-        return shape.fill(ProviderIcon.seriesColor(share.id).opacity(0.78))
+        let color = ProviderIcon.seriesColor(share.id)
+        // 边缘比中间亮一点，像有厚度的玻璃
+        return shape.fill(color.opacity(0.72).shadow(.inner(color: color, radius: 6)))
             .overlay(shape.strokeBorder(EdgeHighlight.gradient, lineWidth: 0.7))
             .overlay {
                 // 太窄时只留百分比，再窄就不写，图例里仍有完整内容
                 if width > 90 {
-                    Text(name(share.id) + " " + percent)
+                    Text(name(share.id) + " " + percent).rollingNumber(percent)
                 } else if width > 30 {
-                    Text(percent)
+                    Text(percent).rollingNumber(percent)
                 }
             }
             .font(.system(size: 12, weight: .semibold)).lineLimit(1)
@@ -253,14 +260,14 @@ struct ProviderPage: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            quota
+            quota.entrance()
             if !provider.hasUsage {
                 Text("\(provider.name) 暂不支持本地用量统计").font(.system(size: 12)).foregroundStyle(.dimmed)
                     .frame(maxWidth: .infinity).padding(.vertical, 8)
             } else if let report {
-                statistics(report).padding(.horizontal, 8)
-                CostSection(report: report, provider: provider.id)
-                ActivitySection(report: report, provider: provider.id)
+                statistics(report).padding(.horizontal, 8).entrance(1)
+                CostSection(report: report, provider: provider.id).entrance(2)
+                ActivitySection(report: report, provider: provider.id).entrance(3)
             } else {
                 UsageUnavailable(content: content)
             }
@@ -284,9 +291,8 @@ struct ProviderPage: View {
                         .font(.system(size: 11.5)).foregroundStyle(.dimmed)
                 }
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 28), count: 2), spacing: 16) {
-                    ForEach(Self.bars(rows), id: \.title) { QuotaBar(title: $0.title, cell: $0.cell) }
+                    ForEach(Self.bars(rows), id: \.title) { QuotaBar(title: $0.title, cell: $0.cell, isStale: rows[0].isStale) }
                 }
-                .opacity(rows[0].isStale ? 0.6 : 1)
             }
             .help(rows[0].help)
             .padding(.horizontal, 8)
@@ -320,6 +326,7 @@ struct ProviderPage: View {
 private struct QuotaBar: View {
     let title: String
     let cell: PanelContent.Cell
+    let isStale: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -332,7 +339,8 @@ private struct QuotaBar: View {
             }
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(DisplayText.percent(cell.remaining)).font(.system(size: 26, weight: .semibold))
-                    .foregroundStyle(cell.level == .critical ? PanelContent.Level.criticalText : .white)
+                    .foregroundStyle(cell.level == .critical ? PanelContent.Level.criticalText : isStale ? .dimmed : .white)
+                    .rollingNumber(DisplayText.percent(cell.remaining))
                 Text("剩余").foregroundStyle(.dimmed)
                 Spacer(minLength: 0)
                 if let used = DisplayText.used(remaining: cell.remaining) { Text("已用 " + used).foregroundStyle(.dimmed) }
@@ -340,10 +348,14 @@ private struct QuotaBar: View {
             GeometryReader { geometry in
                 Capsule().fill(.white.opacity(0.18))
                 if let remaining = cell.remaining, remaining > 0 {
-                    Capsule().fill(cell.color).frame(width: max(6, geometry.size.width * remaining / 100))
+                    Growing { progress in
+                        Capsule().fill(LinearGradient(colors: cell.gradient, startPoint: .leading, endPoint: .trailing))
+                            .frame(width: max(6, geometry.size.width * remaining / 100 * progress))
+                    }
+                    .motion(Motion.grow, value: remaining)
                 }
             }
-            .frame(height: 6)
+            .frame(height: 6).opacity(isStale ? 0.6 : 1)
         }
         .font(.system(size: 11.5)).lineLimit(1)
         .help(cell.help)
@@ -365,7 +377,7 @@ private struct CostSection: View {
         HStack(spacing: 16) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("等价成本").font(.system(size: 13, weight: .semibold))
-                Text(month.cost).font(.system(size: 18, weight: .semibold))
+                Text(month.cost).font(.system(size: 18, weight: .semibold)).rollingNumber(month.cost)
                 Text("近 30 天").foregroundStyle(.dimmed)
             }
             .frame(width: 96, alignment: .leading)
@@ -376,11 +388,15 @@ private struct CostSection: View {
                         let ratio = maximum > 0 ? day.total.usd / maximum : 0
                         let height = max(2, size.height * ratio)
                         let rect = CGRect(x: CGFloat(index) * step, y: size.height - height, width: step - 3, height: height)
-                        let opacity = hovered == index ? 1 : ratio > 0 ? 0.68 : 0.16
+                        let top = hovered == index ? 1 : ratio > 0 ? 0.8 : 0.16
                         context.fill(
-                            Path(roundedRect: rect, cornerRadius: min(2.5, height / 2)), with: .color(.white.opacity(opacity)))
+                            Path(roundedRect: rect, cornerRadius: min(2.5, height / 2)),
+                            with: .linearGradient(
+                                Gradient(colors: [.white.opacity(top), .white.opacity(ratio > 0 ? top * 0.6 : top)]),
+                                startPoint: CGPoint(x: 0, y: rect.minY), endPoint: CGPoint(x: 0, y: size.height)))
                     }
                 }
+                .growsUp()
             }
             .frame(height: 58)
             VStack(alignment: .trailing, spacing: 2) {
@@ -433,6 +449,7 @@ private struct ActivitySection: View {
         } content: {
             GeometryReader { geometry in
                 chart(weeks)
+                    .id(mode).transition(.opacity).motion(value: mode)
                     .contentShape(Rectangle())
                     .onContinuousHover { phase in
                         guard case .active(let point) = phase else { return hovered = nil }
@@ -491,7 +508,7 @@ private struct ActivitySection: View {
                 guard month != last, column - lastColumn >= 3, column < weeks.count - 1 else { continue }
                 lastColumn = column
                 context.draw(
-                    Text("\(month)月").font(.system(size: 9.5)).foregroundStyle(.white.opacity(0.6)),
+                    Text("\(month)月").font(.system(size: 9.5)).foregroundStyle(.dimmed),
                     at: CGPoint(x: CGFloat(column) * step, y: size.height / 2 + 2), anchor: .leading)
             }
         }
@@ -567,8 +584,8 @@ struct Statistic: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title).font(.system(size: 11.5)).foregroundStyle(.dimmed)
-            Text(value).font(.system(size: 18, weight: .semibold))
-            if let detail { Text(detail).font(.system(size: 11.5)).foregroundStyle(.dimmed) }
+            Text(value).font(.system(size: 18, weight: .semibold)).rollingNumber(value)
+            if let detail { Text(detail).font(.system(size: 11.5)).foregroundStyle(.dimmed).rollingNumber(detail) }
         }
         .lineLimit(1).minimumScaleFactor(0.8)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -580,32 +597,59 @@ struct SegmentedPills<Option: Hashable>: View {
     let options: [Option]
     let title: (Option) -> String
     @Binding var selection: Option
+    @Namespace private var namespace
 
     var body: some View {
         HStack(spacing: 5) {
             ForEach(options, id: \.self) { option in
                 let isSelected = option == selection
                 Button(title(option)) { selection = option }
-                    .buttonStyle(SegmentButtonStyle(isSelected: isSelected))
+                    .buttonStyle(SegmentButtonStyle(isSelected: isSelected, drawsSelection: false))
+                    // 选中的底色在按钮之间滑动
+                    .background { if isSelected { SegmentThumb().matchedGeometryEffect(id: "thumb", in: namespace) } }
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
+        .motion(value: selection)
+    }
+}
+
+/// 选中项的底色。再亮的话，白色背景下文字的对比度就不够了，所以主要靠描边区分。
+private struct SegmentThumb: View {
+    var body: some View {
+        Capsule().fill(.white.opacity(0.11))
+            .overlay(Capsule().strokeBorder(EdgeHighlight.gradient.opacity(1.4), lineWidth: 0.8))
     }
 }
 
 /// 留白必须写在样式里才属于按钮。写在按钮外面时，只有文字能点。
 struct SegmentButtonStyle: ButtonStyle {
     let isSelected: Bool
+    /// 选中的底色由外面绘制时为 false
+    var drawsSelection = true
     @State private var isHovering = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(.white.opacity(isSelected || isHovering ? 1 : 0.68))
+            .foregroundStyle(.white.opacity(isSelected || isHovering ? 1 : 0.85))
             .padding(.horizontal, 10).frame(height: 21)
-            .background(.white.opacity(configuration.isPressed ? 0.34 : isSelected ? 0.27 : isHovering ? 0.14 : 0.07), in: Capsule())
+            .background { if !isSelected { Capsule().fill(.white.opacity(configuration.isPressed ? 0.16 : isHovering ? 0.09 : 0.03)) } }
+            .background { if isSelected, drawsSelection { SegmentThumb() } }
             .contentShape(Capsule())
+            .pressEffect(configuration.isPressed, isHovering: isHovering)
             .onHover { isHovering = $0 }
+    }
+}
+
+extension View {
+    /// 柱状图首次出现时从底边长出来。
+    func growsUp() -> some View { modifier(GrowsUp()) }
+}
+
+private struct GrowsUp: ViewModifier {
+    func body(content: Content) -> some View {
+        Growing { progress in content.scaleEffect(y: max(progress, 0.01), anchor: .bottom) }
     }
 }
 

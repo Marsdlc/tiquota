@@ -94,7 +94,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     #if DEBUG
     private var backdrop: NSWindow?
 
-    /// 开发时在灵动岛后面垫一张图，核对毛玻璃效果时就不会截到其他窗口。
+    /// 开发时在灵动岛后面垫一张图，核对液态玻璃效果时就不会截到其他窗口。
     private func showBackdrop(_ path: String) {
         guard let screen = NSScreen.screens.first, let image = NSImage(contentsOfFile: path) else { return }
         let frame = NSRect(x: screen.frame.midX - 360, y: screen.frame.maxY - 720, width: 720, height: 720)

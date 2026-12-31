@@ -93,11 +93,11 @@ struct BoardView: View {
 
     @ViewBuilder private var quotaSummary: some View {
         HStack(spacing: 6) {
-            QuotaRing(remaining: content.tightest?.remaining, level: content.tightest?.level ?? .normal, color: content.tightest?.color)
+            QuotaRing(remaining: content.tightest?.remaining, level: content.tightest?.level ?? .normal, gradient: content.tightest?.gradient)
                 .frame(width: 13, height: 13)
             if let cell = content.tightest {
                 Text([DisplayText.percent(cell.remaining), cell.note].filter { !$0.isEmpty }.joined(separator: " · "))
-                    .opacity(cell.isStale ? 0.6 : 1)
+                    .foregroundStyle(cell.isStale ? .dimmed : .white)
             } else {
                 Text("用量")
             }
@@ -164,10 +164,17 @@ struct TightLabelStyle: LabelStyle {
 
 private struct SessionsPage: View {
     let content: PanelContent
+    /// 刚打开时依次出现，之后变化的卡片立即出现
+    @State private var hasAppeared = false
 
     var body: some View {
         VStack(spacing: 8) {
-            ForEach(content.sessions) { SessionCard(session: $0) }
+            ForEach(Array(content.sessions.enumerated()), id: \.element.id) { index, session in
+                // 换位置时不滑动：卡片是半透明的，交错经过时文字会叠在一起。改为在新位置淡入
+                // `id` 要放在 `entrance` 外面，换位置时才会重新淡入
+                SessionCard(session: session).entrance(hasAppeared ? 0 : index)
+                    .id([session.id.provider.rawValue, session.id.sessionID, "\(index)"]).transition(.identity)
+            }
             if content.sessions.isEmpty {
                 Text("开始使用 Claude 或 Codex 后，会话会显示在这里")
                     .font(.system(size: 12)).foregroundStyle(.dimmed)
@@ -177,12 +184,14 @@ private struct SessionsPage: View {
                 Text("还有 \(content.hiddenSessions) 个会话").font(.system(size: 11)).foregroundStyle(.dimmed)
             }
         }
+        .onAppear { hasAppeared = true }
     }
 }
 
 private struct SessionCard: View {
     let session: PanelContent.Session
     private static let shape = RoundedRectangle(cornerRadius: 17, style: .continuous)
+    @State private var isHovering = false
 
     var body: some View {
         HStack(spacing: 12) {
@@ -190,7 +199,7 @@ private struct SessionCard: View {
             VStack(spacing: 5) {
                 HStack(spacing: 8) {
                     Text(session.title).font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(.white.opacity(isIdle ? 0.72 : 1))
+                        .foregroundStyle(.white.opacity(isIdle ? 0.78 : 1))
                         .truncationMode(.tail)
                     Spacer(minLength: 8)
                     details([session.model, session.elapsed])
@@ -198,7 +207,7 @@ private struct SessionCard: View {
                         .foregroundStyle(ProviderIcon.tint(session.id.provider))
                 }
                 HStack(spacing: 8) {
-                    Text(session.status).fontWeight(.semibold).foregroundStyle(.white.opacity(isIdle ? 0.72 : 1))
+                    Text(session.status).fontWeight(.semibold).foregroundStyle(.white.opacity(isIdle ? 0.78 : 1))
                     if let project = session.project {
                         Text(project).foregroundStyle(.dimmed).truncationMode(.middle)
                     }
@@ -219,26 +228,42 @@ private struct SessionCard: View {
             .lineLimit(1)
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
-        .background(background, in: Self.shape)
-        .overlay(Self.shape.strokeBorder(EdgeHighlight.gradient.opacity(0.75), lineWidth: 0.7))
+        .background { background.clipShape(Self.shape).motion(value: session.phase) }
+        .overlay(Self.shape.strokeBorder(EdgeHighlight.gradient(rim).opacity(isIdle ? 0.6 : 1.2), lineWidth: 0.8).motion(value: session.phase))
         .contentShape(Self.shape)
+        .brightness(isHovering ? 0.025 : 0).motion(Motion.quick, value: isHovering)
+        .onHover { isHovering = $0 }
         .help(session.help)
         .accessibilityElement(children: .combine)
     }
 
     private var isIdle: Bool { session.phase == .idle }
 
-    private var background: LinearGradient {
-        let tint = switch session.phase {
-        case .generating: Color(hex: 0x845CFF)
-        case .runningTool: Color(hex: 0x2EAACD)
-        case .idle: Color.white
+    private var tint: Color {
+        switch session.phase {
+        case .generating: Color(hex: 0x633CDC)
+        case .runningTool: Color(hex: 0x0C5F7D)
+        case .idle: .white
         }
-        return LinearGradient(
-            stops: [
-                .init(color: tint.opacity(isIdle ? 0.06 : 0.3), location: 0),
-                .init(color: tint.opacity(isIdle ? 0.06 : 0.07), location: 0.6),
-            ], startPoint: .leading, endPoint: .trailing)
+    }
+
+    private var rim: Color {
+        switch session.phase {
+        case .generating: Color(hex: 0xC9B4FF)
+        case .runningTool: Color(hex: 0xA0EBFA)
+        case .idle: .white
+        }
+    }
+
+    /// 光从左侧的光球散开，照亮卡片。颜色要够深，否则白色背景下看不清上面的次要文字。
+    private var background: some View {
+        ZStack {
+            // 空闲的卡片只比面板亮一点，否则白色背景下次要文字会看不清
+            tint.opacity(isIdle ? 0.03 : 0.08)
+            RadialGradient(
+                colors: [tint.opacity(isIdle ? 0 : 0.42), tint.opacity(0)], center: UnitPoint(x: 0.05, y: 0.5),
+                startRadius: 0, endRadius: 260)
+        }
     }
 
     private var separator: some View {

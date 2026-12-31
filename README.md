@@ -1,7 +1,7 @@
 # Tiquota
 
 [![最新版本](https://img.shields.io/github/v/release/Marsdlc/tiquota?label=%E7%89%88%E6%9C%AC)](https://github.com/Marsdlc/tiquota/releases/latest)
-![macOS 14+](https://img.shields.io/badge/macOS-14%2B-black)
+![macOS 26+](https://img.shields.io/badge/macOS-26%2B-black)
 [![MIT](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-MIT-blue)](LICENSE)
 
 Tiquota 是一款 macOS 菜单栏应用，在刘海和菜单栏里显示 Claude、Codex、Antigravity 的剩余额度、本地用量、等价成本和生成速率。
@@ -20,7 +20,7 @@ Tiquota 是一款 macOS 菜单栏应用，在刘海和菜单栏里显示 Claude�
 
 ## 安装
 
-系统要求：Apple 芯片的 Mac，macOS 14 或更高版本。查看额度需要先安装并登录对应的命令行工具：`claude`、`codex` 或 `agy`。
+系统要求：Apple 芯片的 Mac，macOS 26 或更高版本。查看额度需要先安装并登录对应的命令行工具：`claude`、`codex` 或 `agy`。
 
 1. 从 [Releases](https://github.com/Marsdlc/tiquota/releases/latest) 下载 `Tiquota-<版本>.dmg`。
 2. 打开后，把 Tiquota 拖到 Applications 文件夹。

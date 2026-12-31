@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 独立窗口的背景：深色毛玻璃，明细窗口和设置窗口共用。
+/// 独立窗口的背景：深色液态玻璃，明细窗口和设置窗口共用。
 struct WindowBackground: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
@@ -9,8 +9,7 @@ struct WindowBackground: View {
             if reduceTransparency {
                 Color(hex: 0x16161E)
             } else {
-                FrostedGlass()
-                Color(hex: 0x14141E).opacity(0.5)
+                DarkGlass(shape: Rectangle())
             }
         }
         .ignoresSafeArea()
@@ -36,7 +35,7 @@ struct SettingsCard<Content: View>: View {
             }
             VStack(spacing: 0) { content }
                 .padding(.horizontal, 14)
-                .background(.white.opacity(0.06), in: Self.shape)
+                .background(.white.opacity(0.035), in: Self.shape)
                 .overlay(Self.shape.strokeBorder(EdgeHighlight.gradient.opacity(0.6), lineWidth: 0.7))
         }
     }
@@ -126,8 +125,9 @@ struct TextPillStyle: ButtonStyle {
         configuration.label
             .font(.system(size: 11.5, weight: .medium)).foregroundStyle(.white)
             .padding(.horizontal, 12).frame(height: 24)
-            .background(.white.opacity(configuration.isPressed ? 0.3 : isHovering ? 0.2 : 0.12), in: Capsule())
+            .background(.white.opacity(configuration.isPressed ? 0.3 : isHovering ? 0.2 : 0.1), in: Capsule())
             .contentShape(Capsule())
+            .pressEffect(configuration.isPressed, isHovering: isHovering)
             .opacity(isEnabled ? 1 : 0.4)
             .onHover { isHovering = $0 }
     }
@@ -153,7 +153,7 @@ struct PillPicker<Option: Hashable>: View {
             }
             .font(.system(size: 11.5, weight: .medium)).fixedSize()
             .padding(.leading, 12).padding(.trailing, 10).frame(height: 24)
-            .background(.white.opacity(0.12), in: Capsule())
+            .background(.white.opacity(0.1), in: Capsule())
             .contentShape(Capsule())
         }
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()

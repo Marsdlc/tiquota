@@ -148,5 +148,6 @@ private struct PanelRoot: View {
         .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
         .background(BoardBackground(shape: shape, blendsWithNotch: false))
         .clipShape(shape)
+        .environment(\.animatesEntrance, true)
     }
 }

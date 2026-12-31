@@ -1,11 +1,10 @@
 安装 Tiquota
 
-需要 Apple 芯片的 Mac 和 macOS 14 或更高版本。
+需要 Apple 芯片的 Mac 和 macOS 26 或更高版本。
 
 1. 把 Tiquota 拖到旁边的 Applications（应用程序）文件夹。
 2. 在“应用程序”里打开 Tiquota。如果系统提示无法验证，先点“完成”，不要移到废纸篓。
 3. 打开“系统设置 → 隐私与安全性”，往下找到 Tiquota，点“仍要打开”，再按提示确认。
-   macOS 14 也可以按住 Control 点击应用，选择“打开”。
 
 只有第一次打开需要这样做，以后可以在应用内更新。出现提示是因为应用没有经过 Apple 公证，
 请只从 https://github.com/Marsdlc/tiquota/releases 下载安装包。

@@ -12,8 +12,17 @@ struct PhaseOrb: View {
         OrbLayer(phase: phase, isAnimated: phase != .idle && !reduceMotion)
             .frame(width: size, height: size)
             .clipShape(Circle())
-            .overlay(Circle().strokeBorder(.white.opacity(0.3), lineWidth: 0.7))
+            .overlay { gloss }
             .accessibilityHidden(true)
+    }
+
+    /// 顶部的高光和一圈反光，让光球像玻璃做的
+    private var gloss: some View {
+        ZStack {
+            Ellipse().fill(LinearGradient(colors: [.white.opacity(0.42), .white.opacity(0)], startPoint: .top, endPoint: .bottom))
+                .frame(width: size * 0.6, height: size * 0.28).offset(y: -size * 0.3).blur(radius: size * 0.03)
+            Circle().strokeBorder(EdgeHighlight.gradient, lineWidth: 0.8)
+        }
     }
 }
 
@@ -28,6 +37,8 @@ private struct OrbLayer: NSViewRepresentable {
 private final class OrbView: NSView {
     private let base = CAGradientLayer()
     private let wave = CAGradientLayer()
+    /// 第二道光，与第一道反向流动
+    private let ripple = CAGradientLayer()
     private var phase: SessionPhase?
     private var isAnimated = false
 
@@ -36,7 +47,7 @@ private final class OrbView: NSView {
         let root = CALayer()
         layer = root
         wantsLayer = true
-        for layer in [base, wave] {
+        for layer in [base, ripple, wave] {
             layer.type = .radial
             layer.startPoint = CGPoint(x: 0.5, y: 0.5)
             layer.endPoint = CGPoint(x: 1, y: 1)
@@ -53,20 +64,26 @@ private final class OrbView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         base.frame = bounds
-        wave.bounds = CGRect(x: 0, y: 0, width: bounds.width * 1.5, height: bounds.height * 0.42)
+        wave.bounds = CGRect(x: 0, y: 0, width: bounds.width * 1.4, height: bounds.height * 0.34)
         wave.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        ripple.bounds = CGRect(x: 0, y: 0, width: bounds.width * 1.5, height: bounds.height * 0.62)
+        ripple.position = CGPoint(x: bounds.midX, y: bounds.midY - bounds.height * 0.08)
         CATransaction.commit()
         animate()
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        // 离开窗口后动画会被移除，回来时重新添加
-        if window != nil { animate() }
+        // 离开窗口后动画会停止，回来时重新添加
+        guard window != nil else { return }
+        wave.removeAllAnimations()
+        ripple.removeAllAnimations()
+        animate()
     }
 
     func update(phase: SessionPhase, isAnimated: Bool) {
         guard phase != self.phase || isAnimated != self.isAnimated else { return }
+        let isFirst = self.phase == nil
         self.phase = phase
         self.isAnimated = isAnimated
         let (inner, outer, light): (Int, Int, Int) = switch phase {
@@ -76,19 +93,32 @@ private final class OrbView: NSView {
         }
         let color = NSColor(hex: light)
         CATransaction.begin()
-        CATransaction.setDisableActions(true)
+        // 状态变化时颜色渐变，第一次直接就位
+        CATransaction.setDisableActions(isFirst || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        CATransaction.setAnimationDuration(0.35)
         base.colors = [NSColor(hex: inner).cgColor, NSColor(hex: outer).cgColor]
-        wave.colors = [color.cgColor, color.withAlphaComponent(0.75).cgColor, color.withAlphaComponent(0).cgColor]
-        wave.locations = [0, 0.35, 0.7]
+        // 中间接近白色，向两端变成状态的颜色
+        let core = phase == .idle ? color : color.blended(withFraction: 0.6, of: .white) ?? color
+        wave.colors = [core.cgColor, color.withAlphaComponent(0.85).cgColor, color.withAlphaComponent(0).cgColor]
+        wave.locations = [0, 0.32, 0.7]
+        ripple.colors = [color.withAlphaComponent(0.6).cgColor, color.withAlphaComponent(0.2).cgColor, color.withAlphaComponent(0).cgColor]
+        ripple.locations = [0, 0.4, 0.7]
+        ripple.opacity = phase == .idle ? 0.2 : 0.8
         wave.opacity = phase == .idle ? 0.35 : 1
         CATransaction.commit()
         animate()
     }
 
+    private static let keys = ["transform.rotation.z", "transform.scale.y"]
+
     private func animate() {
-        wave.removeAllAnimations()
-        guard isAnimated, bounds.height > 0 else { return }
-        func add(_ key: String, _ from: Double, _ to: Double, _ duration: Double) {
+        if !isAnimated {
+            for key in Self.keys { wave.removeAnimation(forKey: key) }
+            return ripple.removeAnimation(forKey: Self.keys[0])
+        }
+        // 已经在播放的不重新添加，否则每次布局光波都会跳回起点
+        func add(_ layer: CALayer, _ key: String, _ from: Double, _ to: Double, _ duration: Double) {
+            guard layer.animation(forKey: key) == nil else { return }
             let animation = CABasicAnimation(keyPath: key)
             animation.fromValue = from
             animation.toValue = to
@@ -98,10 +128,11 @@ private final class OrbView: NSView {
             animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             // 光球很小，低帧率就够了
             animation.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 24)
-            wave.add(animation, forKey: key)
+            layer.add(animation, forKey: key)
         }
-        add("transform.rotation.z", -0.2, 0.2, 2.6)
-        add("transform.scale.y", 0.75, 1.2, 1.7)
+        add(wave, Self.keys[0], -0.26, 0.22, 2.6)
+        add(wave, Self.keys[1], 0.65, 1.2, 1.7)
+        add(ripple, Self.keys[0], 0.28, -0.28, 3.4)
     }
 }
 
