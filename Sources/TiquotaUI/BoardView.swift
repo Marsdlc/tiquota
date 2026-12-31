@@ -15,7 +15,7 @@ struct LiveBoardView: View {
         BoardView(
             content: input.panel(), state: state, providers: input.enabled, report: model.report(now: now),
             onRefresh: model.refresh, onSettings: onSettings, onDetails: onDetails, onClose: onClose,
-            observeUsage: model.observeUsage)
+            newVersion: model.updates.available?.version.description, observeUsage: model.observeUsage)
             // Codex 改名时不会写会话日志，打开面板时补查一次
             .onAppear { model.updateTitles() }
     }
@@ -41,6 +41,8 @@ struct BoardView: View {
     /// 打开明细窗口，参数为正在查看的工具
     var onDetails: (ProviderID?) -> Void = { _ in }
     var onClose: () -> Void = {}
+    /// 可以安装的新版本，有时在设置按钮上显示圆点
+    var newVersion: String?
     /// 用量页显示期间一直运行，消失时取消
     var observeUsage: () async -> Void = {}
 
@@ -107,6 +109,8 @@ struct BoardView: View {
 
     // MARK: - 底部
 
+    private var settingsLabel: String { "设置" + (newVersion.map { "，新版本 \($0) 可以安装" } ?? "") }
+
     private var footer: some View {
         HStack(spacing: 8) {
             if state.page == .sessions {
@@ -135,7 +139,10 @@ struct BoardView: View {
             Button(action: onRefresh) { Image(systemName: "arrow.clockwise") }
                 .disabled(content.isRefreshing).help("立即更新额度，\(content.updateNote)").accessibilityLabel("立即更新")
             Button(action: onSettings) { Image(systemName: "gearshape") }
-                .help("设置").accessibilityLabel("设置")
+                .overlay(alignment: .topTrailing) {
+                    if newVersion != nil { Circle().fill(Color(hex: 0x4DB8FF)).frame(width: 7, height: 7) }
+                }
+                .help(settingsLabel).accessibilityLabel(settingsLabel)
         }
         .buttonStyle(RoundButtonStyle())
         .font(.system(size: 12, weight: .medium))

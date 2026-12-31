@@ -1,6 +1,7 @@
 #!/bin/bash
 # 生成 dist/Tiquota.app 并用本地证书签名。版本号取自最近的 git 标签，例如 v0.2.0。
-# --no-logos：不打包各家的标志，改用几何图形。公开发布时使用，原因见 docs/DEVELOPMENT.md 第 14 节
+# 本机有 Resources/ProviderIcons 时会一起打包，否则界面使用几何图形。
+# --no-logos：不打包这些图标。公开发布时使用，原因见 docs/DEVELOPMENT.md 第 14 节
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 source scripts/signing.sh
@@ -37,7 +38,7 @@ if revision="$(git describe --tags --match 'v[0-9]*' --dirty 2>/dev/null)"; then
   plutil -replace TiquotaRevision -string "${revision#v}" "$contents/Info.plist"
 fi
 cp Resources/THIRD_PARTY_NOTICES.md "$contents/Resources/"
-if [[ $logos == 1 ]]; then cp -R Resources/ProviderIcons "$contents/Resources/"; fi
+if [[ $logos == 1 && -d Resources/ProviderIcons ]]; then cp -R Resources/ProviderIcons "$contents/Resources/"; fi
 swift scripts/make-icon.swift "$staging/AppIcon.iconset"
 iconutil -c icns "$staging/AppIcon.iconset" -o "$contents/Resources/AppIcon.icns"
 strip -x "$contents/MacOS/Tiquota"

@@ -30,6 +30,7 @@ final class AppModel {
     private(set) var storage: StorageInfo?
     private(set) var isRescanning = false
     private(set) var rescanResult: String?
+    let updates: UpdateModel
     /// 当前是否有灵动岛可以显示提醒
     var hasIsland = false
 
@@ -38,6 +39,7 @@ final class AppModel {
             guard settings != oldValue else { return }
             settings.save(to: defaults)
             updateDormancy()
+            updates.setAutomatic(settings.checksForUpdates)
             Task { await applySettings(previous: oldValue) }
         }
     }
@@ -76,14 +78,16 @@ final class AppModel {
     @ObservationIgnored var onAlertsChanged: () -> Void = {}
     @ObservationIgnored var onTestAlert: () -> Void = {}
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, updates: UpdateModel? = nil) {
         self.defaults = defaults
+        self.updates = updates ?? UpdateModel()
         settings = AppSettings.load(from: defaults)
         alerts = defaults.data(forKey: Self.alertsKey)
             .flatMap { try? JSONDecoder().decode([AlertChannel: QuotaAlertTracker].self, from: $0) } ?? [:]
     }
 
     func start() async {
+        updates.setAutomatic(settings.checksForUpdates)
         providers = await ProviderRegistry.all(environment: environment)
         for (id, path) in settings.executablePaths { await setExecutable(path, for: id) }
         await startQuota()

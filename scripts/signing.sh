@@ -1,6 +1,8 @@
 # 供其他脚本 source。用本机生成的证书签名，每次打包后系统仍认作同一个应用，不用重新授权。
-# 证书不受 Apple 信任，不能代替 Developer ID：别人首次打开时仍会被系统拦截。
-# 证书放在单独的钥匙串里，不改动登录钥匙串和系统的信任设置。删除这个文件夹后会重新生成
+# 证书不受 Apple 信任，不能代替 Developer ID：下载后首次打开时仍会被系统拦截。
+# 应用内更新要求新旧版本用同一张证书签名，所以发布过版本后要一直保留这张证书。
+# 证书放在单独的钥匙串里，不改动登录钥匙串和系统的信任设置。删除这个文件夹后会重新生成，
+# 但已经安装的旧版本将无法更新
 signing_dir="$HOME/Library/Application Support/Tiquota Signing"
 
 create_signing_identity() (
@@ -48,7 +50,7 @@ sign_app() {
   local file
   for file in identity password signing.keychain-db; do
     if [[ ! -s "$signing_dir/$file" ]]; then
-      # 换证书后系统会当成另一个应用，所以不自动重新生成
+      # 换证书后系统会当成另一个应用，旧版本也无法更新，所以不自动重新生成
       echo "签名证书缺少 ${file}。可以删除这个文件夹，重新生成证书：$signing_dir" >&2
       return 1
     fi

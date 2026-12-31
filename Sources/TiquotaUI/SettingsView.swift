@@ -91,13 +91,8 @@ private struct GeneralSettings: View {
             SettingsToggle(
                 "登录时自动启动", detail: loginError, isOn: Binding(get: { launchesAtLogin }, set: setLaunchAtLogin))
         }
-        Text(Self.version).textSelection(.enabled)
-            .font(.system(size: 11)).foregroundStyle(.dimmed).padding(.horizontal, 6)
+        UpdateSettings(updates: model.updates, isAutomatic: $model.settings.checksForUpdates)
     }
-
-    /// 打包时写入的完整版本，例如 `0.2.0`，或者带有提交编号的 `0.2.0-3-g1a2b3c4`
-    private static let version = (Bundle.main.object(forInfoDictionaryKey: "TiquotaRevision") as? String)
-        .map { "Tiquota \($0)" } ?? "Tiquota 开发版"
 
     private func setLaunchAtLogin(_ enabled: Bool) {
         do {
@@ -107,6 +102,47 @@ private struct GeneralSettings: View {
             loginError = "设置失败：\(error.localizedDescription)"
         }
         launchesAtLogin = SMAppService.mainApp.status == .enabled
+    }
+}
+
+private struct UpdateSettings: View {
+    let updates: UpdateModel
+    @Binding var isAutomatic: Bool
+
+    var body: some View {
+        SettingsCard("关于") {
+            SettingsRow(Self.version, detail: status) { buttons }
+            if updates.current != nil {
+                RowSeparator()
+                SettingsToggle("自动检查更新", detail: "每天从 GitHub 检查一次", isOn: $isAutomatic)
+            }
+        }
+    }
+
+    /// 打包时写入的完整版本，例如 `0.2.0`，或者带有提交编号的 `0.2.0-3-g1a2b3c4`
+    private static let version = "Tiquota " + (Bundle.main.object(forInfoDictionaryKey: "TiquotaRevision") as? String ?? "开发版")
+
+    private var status: String? {
+        switch updates.phase {
+        case .idle: nil
+        case .checking: "正在检查更新…"
+        case .upToDate: "已是最新版本"
+        case .available(let release): "新版本 \(release.version) 可以安装，完成后自动重新打开"
+        case .installing(let release): "正在下载并安装 \(release.version)…"
+        case .failed(let reason, _): reason
+        }
+    }
+
+    @ViewBuilder private var buttons: some View {
+        if let release = updates.available {
+            let hasFailed = updates.phase != .available(release)
+            Button(hasFailed ? "下载页" : "更新内容") { NSWorkspace.shared.open(release.page) }.buttonStyle(TextPillStyle())
+            Button(hasFailed ? "重试" : "立即更新") { Task { await updates.install(release) } }.buttonStyle(TextPillStyle())
+        } else if updates.current != nil {
+            Button("检查更新") { Task { await updates.check() } }.buttonStyle(TextPillStyle()).disabled(updates.isBusy)
+        } else {
+            Link("项目主页", destination: URL(string: "https://github.com/Marsdlc/tiquota")!).buttonStyle(TextPillStyle())
+        }
     }
 }
 

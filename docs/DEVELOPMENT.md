@@ -23,7 +23,7 @@ Tiquota 是一个 macOS 原生菜单栏应用，用来查看 AI 编程工具的�
 - 不读取、保存或刷新任何一家的登录凭据，不导入浏览器 Cookie。
 - 不拦截网络流量，不做本地代理。
 - 不修改 Claude、Codex、Antigravity 的配置文件和会话数据。
-- 首版不做多账号切换、多设备同步、桌面小组件、自动更新。
+- 首版不做多账号切换、多设备同步、桌面小组件。
 
 ### 1.3 默认决定
 
@@ -31,7 +31,7 @@ Tiquota 是一个 macOS 原生菜单栏应用，用来查看 AI 编程工具的�
 
 | 事项 | 默认值 |
 |---|---|
-| 使用方式 | 自用，偶尔发给朋友，使用本地证书签名。对外分发需要 Apple 开发者账号做签名和公证 |
+| 分发方式 | 在 GitHub Releases 发布，MIT 许可证。使用自签名证书，没有经过 Apple 公证，首次打开需要手动放行 |
 | 最低系统版本 | macOS 14 |
 | 构建工具 | 不装 Xcode，使用 Command Line Tools 和 SwiftPM |
 | 界面语言 | 简体中文，文案集中管理，方便以后加语言 |
@@ -102,7 +102,7 @@ CodexBar 和 token-monitor 都是 MIT 许可，zstd 是 BSD 许可。移植的�
 Package.swift
 Sources/
   CZstd/                 zstd 解码器和许可证
-  TiquotaCore/           数据模型、调度、存储、价格、速率；不依赖 SwiftUI
+  TiquotaCore/           数据模型、调度、存储、价格、速率、应用更新；不依赖 SwiftUI
   TiquotaProviders/
     Claude/  Codex/  Antigravity/
     ProviderRegistry.swift
@@ -110,11 +110,11 @@ Sources/
   TiquotaUI/             灵动岛、菜单栏、设置和应用状态；拆成库以便测试
   Tiquota/               应用入口
 Tests/
-  TiquotaCoreTests/  TiquotaProvidersTests/
+  TiquotaCoreTests/  TiquotaProvidersTests/  TiquotaUITests/
 Resources/
-  Info.plist  THIRD_PARTY_NOTICES.md  ProviderIcons/
+  Info.plist  THIRD_PARTY_NOTICES.md  首次打开说明.txt
 scripts/
-  build.sh  test.sh  bundle.sh  reconcile.sh  update-pricing.sh
+  build.sh  test.sh  install.sh  release.sh 等，见 11.1
 docs/
 ```
 
@@ -291,7 +291,7 @@ Claude 和 Antigravity 的查询本身都不消耗 token（实测，返回的用
 
 ### 6.4 额度提醒
 
-定稿效果图：[alerts.html](design/alerts.html)。判断规则在 `QuotaAlertTracker`，由 `AppModel` 在额度变化时调用。
+判断规则在 `QuotaAlertTracker`，由 `AppModel` 在额度变化时调用。
 
 - 同一个周期里，每个阈值只提醒一次；一次跨过多个阈值时只提醒最低的。
 - 只有提醒过的额度才通知恢复。进入新周期，或者周期中途回升到 90% 以上（服务端提前重置），才算恢复。只回升一部分时重新开始判断，但不通知。
@@ -405,8 +405,6 @@ Claude 和 Antigravity 的查询本身都不消耗 token（实测，返回的用
 
 ### 7.4 明细窗口
 
-定稿效果图：[detail.html](design/detail.html)，其中的手动改价没有做。
-
 - 时间范围：今天、7 天、30 天、自定义（起止日期都包含）。筛选：工具、项目、模型。
 - 总计：成本、token、请求数、缓存命中率。
 - 趋势：按工具堆叠的柱状图，可切换成本和 token。62 天以内按天，370 天以内按周，更长按月。
@@ -516,7 +514,7 @@ tok/min = 全部 token ÷ 响应耗时（秒）× 60
 
 ## 10. 界面
 
-定稿效果图：[island.html](design/island.html)。整体样式参考 QuotaView，布局、代码和素材都是自己做的。它当前版本是 GPL-3.0，不要复制代码；`v0.9.9-build.1` 及更早是 MIT，如需借用要在 `Resources/THIRD_PARTY_NOTICES.md` 注明来源。
+整体样式参考 QuotaView，布局、代码和素材都是自己做的。它当前版本是 GPL-3.0，不要复制代码；`v0.9.9-build.1` 及更早是 MIT，如需借用要在 `Resources/THIRD_PARTY_NOTICES.md` 注明来源。
 
 额度一律显示**剩余**。内部仍保存已用百分比（`Cell.percent`），只在显示时换算。剩余 25% 以下为黄色，10% 以下为红色。
 
@@ -554,18 +552,18 @@ tok/min = 全部 token ÷ 响应耗时（秒）× 60
 
 - 两条横向进度，对应最紧张那一家 5 小时和每周的剩余额度。有灵动岛时只显示图标，否则加上百分比和速率。
 - 休眠时右上角加上小小的 zzz，不遮住进度，图标不变淡。用量页底部的更新时间后面显示“休眠中”。
-- 左键：与刘海在同一块屏幕时展开灵动岛，否则在图标下方打开内容相同的面板。右键显示菜单（立即更新、设置、退出）。
+- 左键：与刘海在同一块屏幕时展开灵动岛，否则在图标下方打开内容相同的面板。右键显示菜单（立即更新、用量明细、设置、检查更新、退出）。
 - 使用等宽数字，最多每秒更新一次；距离上次更新超过一秒时立即更新。
 - 速率有效期（8 秒）过后，如果会话还在生成，显示已用时间；如果在执行工具，保留上一次的速率并变灰；都停下后不显示。
 - 额度到达重置时间后，原来的百分比失效，显示为未知，不参与“最紧张”的比较。
 
 ### 10.4 设置
 
-定稿效果图：[settings.html](design/settings.html)。样式与明细窗口一致：深色毛玻璃，标签在标题栏中间，选项用玻璃卡片分组。宽 520，高度随页面内容变化，顶边不动，屏幕放不下时改为滚动。组件在 `SettingsComponents.swift`，不使用系统的 `Form` 和 `TabView`。
+样式与明细窗口一致：深色毛玻璃，标签在标题栏中间，选项用玻璃卡片分组。宽 520，高度随页面内容变化，顶边不动，屏幕放不下时改为滚动。组件在 `SettingsComponents.swift`，不使用系统的 `Form` 和 `TabView`。
 
 | 分组 | 内容 |
 |---|---|
-| 通用 | 刷新间隔、多久没有会话后休眠、收起时的内容位置、悬停展开、是否显示速率、速率单位、开机启动 |
+| 通用 | 刷新间隔、多久没有会话后休眠、收起时的内容位置、悬停展开、是否显示速率、速率单位、开机启动、版本和更新 |
 | 工具 | 启用或停用、连接状态、单独的刷新间隔、可执行文件路径、全部检查 |
 | 提醒 | 开关、额度阈值、恢复提醒、提醒方式（灵动岛、系统通知）、测试 |
 | 数据 | 数据库大小和内容、重新扫描 |
@@ -584,17 +582,28 @@ tok/min = 全部 token ÷ 响应耗时（秒）× 60
 | `tiquotactl live [工具…]` | 实时显示活跃会话和速率 |
 | `tiquotactl prices [模型…]` | 查看价格，`--update` 立即更新 |
 | `scripts/update-pricing.sh` | 更新随应用打包的备用价格 |
-| `scripts/bundle.sh` | 生成 `dist/Tiquota.app` 并签名；加 `--no-logos` 时不打包各家标志 |
+| `scripts/bundle.sh` | 生成 `dist/Tiquota.app` 并签名；加 `--no-logos` 时不打包本机的标志图标 |
 | `scripts/install.sh` | 打包并安装到 `/Applications`，替换旧版后重新打开 |
-| `scripts/dmg.sh` | 生成 `dist/Tiquota-<版本>.dmg` |
-| `scripts/release.sh <版本>` | 运行测试、打标签、生成 DMG，推送并上传到 GitHub Releases |
+| `scripts/package.sh` | 生成 `dist/Tiquota-<版本>.dmg`（首次安装）和同名的 `.zip`（应用内更新） |
+| `scripts/release.sh <版本>` | 运行测试、打标签、生成安装包，推送并上传到 GitHub Releases。更新内容取自 `CHANGELOG.md` |
 | `scripts/reconcile.sh` | 用本机真实日志对账，只输出汇总数字 |
 
 应用设置 `LSUIElement = true`，不在程序坞显示。因为要读取其他工具的目录并启动 CLI，所以不启用 App Sandbox，也就不能上架 Mac App Store。
 
-**签名**：`scripts/signing.sh` 在首次打包时生成一张本地证书，放在 `~/Library/Application Support/Tiquota Signing` 的单独钥匙串里，不改动登录钥匙串和系统信任设置。每次打包的签名身份相同，系统会认作同一个应用。删除这个文件夹后会生成新证书，通知权限可能要重新授权。它不受 Apple 信任，别人首次打开时仍要手动放行；要避免拦截，需要 Developer ID 签名和公证。
+**签名**：`scripts/signing.sh` 在首次打包时生成一张本地证书，放在 `~/Library/Application Support/Tiquota Signing` 的单独钥匙串里，不改动登录钥匙串和系统信任设置。每次打包的签名身份相同，系统会认作同一个应用。它不受 Apple 信任，下载后首次打开仍要手动放行；要避免拦截，需要 Developer ID 签名和公证。
+
+发布版本使用的证书要一直保留并备份。删除后会生成新证书，已安装的旧版本无法再更新，通知权限也可能要重新授权。
 
 **版本号**：取自最近的 `v*` 标签，构建号为提交总数。完整版本写入 `Info.plist` 的 `TiquotaRevision`，不在标签上时带有之后的提交数和编号，显示在设置的“通用”页底部。
+
+**应用内更新**：由 `UpdateModel` 管理，网络请求和安装在 `TiquotaCore/Update`。没有使用 Sparkle：需要的功能不多，可以沿用现有的签名和界面，也不增加依赖。
+
+- 检查：启动 10 秒后读取一次 GitHub 的 `releases/latest`，之后每天一次，失败时一小时后再试。地址写在 `Info.plist` 的 `TiquotaUpdateFeed`。请求不包含任何用户信息。
+- 提示：设置按钮上显示圆点，右键菜单出现“更新到 x.y.z”。不会自动安装。
+- 校验：解压后先检查代码签名，新版本必须满足当前应用的签名要求，即标识相同、证书相同；再核对版本号和最低系统版本，防止用旧版本冒充。
+- 替换：用 `renamex_np(RENAME_SWAP)` 一步互换新旧两个应用，不会停在一半。下载期间应用被其他方式替换过时，不再覆盖。
+- 重新打开：应用退出后，由独立的脚本打开新版本，并传入 `--update-marker <文件>`。新版本启动 3 秒后（或用户正常退出时）创建这个文件，脚本收到后才删除旧版本。30 秒内没有收到时换回旧版本，并在设置里说明。以后的版本必须保留这个约定，否则更新后会被还原。
+- 只有打包后的应用可以更新。自行编译的版本签名不同，会提示从下载页手动安装。
 
 **应用标识**：原来是 `local.tiquota.app`，现在是 `io.github.marsdlc.tiquota`。首次启动时复制旧标识下的设置，数据库位置不变。
 
@@ -611,6 +620,7 @@ tok/min = 全部 token ÷ 响应耗时（秒）× 60
 | 速率 | 8 秒过期、并发会话合并、历史事件不触发、缺少开始时间 |
 | 调度 | 合并重复查询、失败退避、睡眠和唤醒、休眠 |
 | 存储 | 重复解析结果不变、中断后恢复、数据库升级 |
+| 应用更新 | 签名不同、内容被改动、版本不符、只读位置、替换后撤销、新版本无法打开 |
 
 ### 11.3 验收标准
 
@@ -721,4 +731,4 @@ tok/min = 全部 token ÷ 响应耗时（秒）× 60
 
 使用参考项目代码的规则见 2.2。
 
-**各家标志**：Claude、OpenAI（用于 Codex）和 Antigravity 的标志是各公司的商标，不包含在本项目的授权里。自用影响不大；公开发布前需要确认许可（[OpenAI](https://openai.com/brand/)、[Anthropic](https://www.anthropic.com/legal/trademark-guidelines)、[Google](https://about.google/brand-resource-center/guidance/)），否则用 `scripts/bundle.sh --no-logos` 打包，界面会自动改用几何图形。公开仓库前也要移除 `Resources/ProviderIcons`。
+**各家标志**：Claude、OpenAI（用于 Codex）和 Antigravity 的标志是各公司的商标，不包含在本项目的授权里，所以仓库和公开的安装包都不包含它们，界面使用几何图形。本地编译时，可以在确认许可后（[OpenAI](https://openai.com/brand/)、[Anthropic](https://www.anthropic.com/legal/trademark-guidelines)、[Google](https://about.google/brand-resource-center/guidance/)）把 `claude.svg`、`codex.svg`、`antigravity.svg` 放进 `Resources/ProviderIcons`，`scripts/bundle.sh` 会自动打包。这个文件夹已被 Git 忽略。

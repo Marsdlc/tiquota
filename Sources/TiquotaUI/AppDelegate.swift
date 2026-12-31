@@ -41,6 +41,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         island?.statusItemWindow = { [weak self] in self?.statusItem?.button?.window }
         updateStatusItem()
         panel?.onClose = { [weak self] in self?.statusItem?.button?.highlight(false) }
+        model.updates.didLaunch()
         Task {
             #if DEBUG
             if let path = ProcessInfo.processInfo.environment["TIQUOTA_BACKDROP"] { showBackdrop(path) }
@@ -58,6 +59,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             case "prices": details.show(.prices)
             case "alert": showTestAlert()
             case "menu": showMenu()
+            case "update":
+                await model.updates.check()
+                if let release = model.updates.available { await model.updates.install(release) }
             case let page? where page.hasPrefix("settings"):
                 // 例如 settings,data,alerts，依次切换页面
                 showSettings()
@@ -84,6 +88,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             #endif
         }
     }
+
+    public func applicationWillTerminate(_ notification: Notification) { model.updates.confirmLaunch() }
 
     #if DEBUG
     private var backdrop: NSWindow?
@@ -168,6 +174,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "立即更新", action: #selector(refresh), keyEquivalent: "").target = self
         menu.addItem(withTitle: "用量明细…", action: #selector(openDetails), keyEquivalent: "").target = self
         menu.addItem(withTitle: "设置…", action: #selector(openSettings), keyEquivalent: "").target = self
+        if let release = model.updates.available {
+            let item = menu.addItem(withTitle: "更新到 \(release.version)", action: #selector(installUpdate), keyEquivalent: "")
+            item.target = self
+            item.representedObject = release
+        } else if model.updates.current != nil {
+            menu.addItem(withTitle: "检查更新…", action: #selector(checkForUpdates), keyEquivalent: "").target = self
+        }
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 Tiquota", action: #selector(NSApplication.terminate), keyEquivalent: "")
         statusItem?.show(menu)
@@ -175,6 +188,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func refresh() { model.refresh() }
     @objc private func openSettings() { showSettings() }
+    /// 检查和安装的进度、结果都显示在设置里
+    @objc private func checkForUpdates() {
+        showSettings(.general)
+        Task { await model.updates.check() }
+    }
+    @objc private func installUpdate(_ item: NSMenuItem) {
+        guard let release = item.representedObject as? AppRelease else { return }
+        showSettings(.general)
+        Task { await model.updates.install(release) }
+    }
     @objc private func openDetails() { details.show(.details) }
 
     private func showSettings(_ tab: SettingsTab? = nil) { settings.show(tab) }

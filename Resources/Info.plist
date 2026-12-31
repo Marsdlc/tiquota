@@ -12,6 +12,7 @@
 	<key>CFBundleShortVersionString</key><string>0.1.0</string>
 	<key>CFBundleVersion</key><string>1</string>
 	<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+	<key>TiquotaUpdateFeed</key><string>https://api.github.com/repos/Marsdlc/tiquota/releases/latest</string>
 	<key>LSMinimumSystemVersion</key><string>14.0</string>
 	<key>LSUIElement</key><true/>
 	<key>NSHighResolutionCapable</key><true/>

@@ -428,7 +428,7 @@ private func notices(_ content: PanelContent) -> [PanelContent.Notice] {
         var days: [DailyUsage] = []
         for index in 0..<300 {
             let day = formatter.string(from: calendar.date(byAdding: .day, value: -index, to: now)!)
-            let value = index * 7919 % 101
+            let value = (index + 4) * 7919 % 101
             if value > 25 {
                 days.append(DailyUsage(
                     day: day, provider: .claude,

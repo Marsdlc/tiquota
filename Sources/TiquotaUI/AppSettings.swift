@@ -43,6 +43,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     var alertsOnRecovery = true
     var alertsInIsland = true
     var alertsInSystem = false
+    var checksForUpdates = true
 
     /// 可以选择的阈值
     static let thresholdOptions = [50, 25, 10, 0]
@@ -68,6 +69,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         alertsOnRecovery = read(.alertsOnRecovery, alertsOnRecovery)
         alertsInIsland = read(.alertsInIsland, alertsInIsland)
         alertsInSystem = read(.alertsInSystem, alertsInSystem)
+        checksForUpdates = read(.checksForUpdates, checksForUpdates)
     }
 
     private static let key = "settings"
