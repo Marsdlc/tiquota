@@ -48,7 +48,7 @@ public struct AntigravityQuotaSource: QuotaSource {
         struct Payload: Decodable { let groups: [Group] }
         struct Group: Decodable {
             let name: String?
-            let buckets: [Bucket]
+            var buckets: [Bucket]
         }
         struct Bucket: Decodable {
             let id: String
@@ -65,7 +65,15 @@ public struct AntigravityQuotaSource: QuotaSource {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         guard let output = try? decoder.decode(Output.self, from: data) else { return nil }
-        let groups = output.command.data.groups.filter { !$0.buckets.isEmpty }
+        let all = output.command.data.groups.filter { !$0.buckets.isEmpty }
+        // 只显示 Antigravity 自己的 5 小时和每周额度，不显示 Claude 和 GPT 的那一组。
+        // 认不出来时说明名称变了，全部保留，不能当作没有额度
+        let own = all.compactMap { group in
+            var group = group
+            group.buckets.removeAll { !["gemini-5h", "gemini-weekly"].contains($0.id) }
+            return group.buckets.isEmpty ? nil : group
+        }
+        let groups = own.isEmpty ? all : own
         let windows = groups.flatMap { group in
             group.buckets.map { bucket in
                 let duration = Self.duration(of: bucket.window)

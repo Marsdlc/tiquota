@@ -26,7 +26,8 @@ public enum ProviderRegistry {
                 logs: CodexLogSource(home: codexHome), titles: CodexTitleSource(home: codexHome)),
             ProviderDescriptor(
                 id: .antigravity, displayName: "Antigravity", command: "agy",
-                quota: AntigravityQuotaSource(environment: environment)),
+                quota: AntigravityQuotaSource(environment: environment),
+                logs: AntigravityLogSource(home: home), titles: AntigravityTitleSource()),
         ]
     }
 }

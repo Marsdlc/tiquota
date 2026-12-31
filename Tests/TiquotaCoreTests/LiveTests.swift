@@ -72,6 +72,16 @@ private func activity(
         #expect(tracker.snapshot(now: start + 1).rate?.outputPerSecond == 40)
     }
 
+    @Test func 重复读到相同的响应不延长有效期() {
+        var tracker = tracker([event("1")])
+        tracker.apply(LiveUpdate(events: [event("1")]), now: start + 5)
+        #expect(tracker.snapshot(now: start + 7.9).rate?.isActive == true)
+        #expect(tracker.snapshot(now: start + 8).rate?.isActive == false)
+        // 内容有更新时重新计时
+        tracker.apply(LiveUpdate(events: [event("1", output: 200)]), now: start + 9)
+        #expect(tracker.snapshot(now: start + 16).rate == LiveRate(outputPerSecond: 100, tokensPerMinute: 33_000, isActive: true))
+    }
+
     @Test func 会话状态和超时() {
         let tracker = tracker([], ["/1": activity(.generating, since: -5, updated: 0), "/2": activity(.idle, session: "b")])
         let snapshot = tracker.snapshot(now: start + 1)

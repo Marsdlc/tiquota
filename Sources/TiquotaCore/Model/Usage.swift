@@ -18,13 +18,18 @@ public struct TokenCounts: Sendable, Equatable, Codable {
         input: Int = 0, cacheRead: Int = 0, cacheWrite: Int = 0, cacheWrite1h: Int = 0,
         output: Int = 0, reasoning: Int = 0
     ) {
-        self.input = max(input, 0)
-        self.cacheRead = max(cacheRead, 0)
-        self.cacheWrite = max(cacheWrite, 0)
-        self.cacheWrite1h = max(cacheWrite1h, 0)
-        self.output = max(output, 0)
-        self.reasoning = min(max(reasoning, 0), max(output, 0))
+        // 日志来自外部程序，异常的数值不能让求和溢出，否则应用会直接崩溃
+        func valid(_ value: Int) -> Int { min(max(value, 0), Self.maximum) }
+        self.input = valid(input)
+        self.cacheRead = valid(cacheRead)
+        self.cacheWrite = valid(cacheWrite)
+        self.cacheWrite1h = valid(cacheWrite1h)
+        self.output = valid(output)
+        self.reasoning = min(valid(reasoning), self.output)
     }
+
+    /// 远大于真实的累计用量，又保证各项相加不会溢出
+    private static let maximum = 1_000_000_000_000_000
 
     /// 送入模型的全部 token，用于判断长上下文分档
     public var context: Int { input + cacheRead + cacheWrite + cacheWrite1h }

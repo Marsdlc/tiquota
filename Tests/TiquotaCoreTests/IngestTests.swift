@@ -470,6 +470,58 @@ private struct TextSource: SessionLogSource {
         }
     }
 
+    @Test(.timeLimit(.minutes(1))) func 无法读取的文件删除后也会通知() async throws {
+        try await withDirectory { directory in
+            let logs = directory.appending(path: "logs")
+            try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+            let file = logs.appending(path: "a.txt")
+            try Data("a s 1\n".utf8).write(to: file)
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+            let ingestor = LogIngestor(
+                sources: [TextSource(roots: [logs])], store: try UsageStore(url: directory.appending(path: "db")), catalog: catalog)
+            let (scans, continuation) = AsyncStream.makeStream(of: Void.self)
+            let task = Task { await ingestor.watch(onScan: { _ in continuation.yield() }) }
+            defer { task.cancel() }
+            var iterator = scans.makeAsyncIterator()
+            await iterator.next()
+            #expect(await ingestor.unreadableFiles.count == 1)
+            try FileManager.default.removeItem(at: file)
+            repeat { await iterator.next() } while await !ingestor.unreadableFiles.isEmpty
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func 文件一直打开时也能及时更新() async throws {
+        try await withDirectory { directory in
+            let logs = directory.appending(path: "logs")
+            try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+            let file = logs.appending(path: "a.txt")
+            try Data("a s 1\n".utf8).write(to: file)
+            var source = TextSource(roots: [logs])
+            source.phase = .generating
+            source.reportsOffset = true
+            let ingestor = LogIngestor(
+                sources: [source], store: try UsageStore(url: directory.appending(path: "db")), catalog: catalog)
+            let (updates, continuation) = AsyncStream.makeStream(of: String?.self)
+            let task = Task {
+                await ingestor.watch(onLive: { $0.activities.values.forEach { continuation.yield($0.model) } })
+            }
+            defer { task.cancel() }
+            var iterator = updates.makeAsyncIterator()
+            _ = await iterator.next()
+            // 等监听建立
+            try await Task.sleep(for: .milliseconds(600))
+            let handle = try FileHandle(forWritingTo: file)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            for index in 2...4 {
+                try handle.write(contentsOf: Data("b s \(index)\n".utf8))
+                let begin = ContinuousClock.now
+                while let model = await iterator.next(), model != "\(index * 6)" {}
+                #expect(ContinuousClock.now - begin < .seconds(2))
+            }
+        }
+    }
+
     @Test func 多个监听互不影响() async throws {
         try await withDirectory { directory in
             let logs = directory.appending(path: "logs")

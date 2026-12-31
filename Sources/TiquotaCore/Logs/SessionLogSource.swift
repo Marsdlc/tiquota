@@ -32,7 +32,13 @@ public protocol SessionLogSource: Sendable {
     var priceVendors: [String] { get }
     /// 需要监听的目录，不存在的目录由调用方忽略。
     var roots: [URL] { get }
+    /// 实际监听的目录。`roots` 会增加时，给出不变的上级目录。默认与 `roots` 相同。
+    var watchedDirectories: [URL] { get }
     func canParse(_ file: URL) -> Bool
+    /// 与日志属于同一份数据的其他文件，例如 SQLite 的 `-wal`。它们变化时重新解析日志。
+    func companions(of file: URL) -> [URL]
+    /// `companions` 的反向关系。不是附属文件时返回 nil。
+    func owner(ofCompanion file: URL) -> URL?
     /// 从上次的位置继续解析，返回新事件和新位置。同一输入重复解析，结果必须相同。
     func parse(_ file: URL, from cursor: LogCursor?) throws -> ParsedBatch
     /// 读到这个位置时会话所处的状态。不支持时返回 nil。
@@ -40,5 +46,8 @@ public protocol SessionLogSource: Sendable {
 }
 
 extension SessionLogSource {
+    public var watchedDirectories: [URL] { roots }
+    public func companions(of file: URL) -> [URL] { [] }
+    public func owner(ofCompanion file: URL) -> URL? { nil }
     public func activity(of file: URL, at cursor: LogCursor) -> SessionActivity? { nil }
 }

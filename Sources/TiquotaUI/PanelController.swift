@@ -138,7 +138,7 @@ private struct PanelRoot: View {
             .scrollBounceBehavior(.basedOnSize)
         }
         .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
-        .background(BoardBackground(shape: shape))
+        .background(BoardBackground(shape: shape, blendsWithNotch: false))
         .clipShape(shape)
     }
 }

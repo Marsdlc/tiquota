@@ -147,7 +147,12 @@ public protocol SessionLogSource: Sendable {
     var priceVendors: [String] { get }
     /// 需要监听的目录，不存在的目录由调用方忽略。
     var roots: [URL] { get }
+    /// 实际监听的目录，默认与 roots 相同。
+    var watchedDirectories: [URL] { get }
     func canParse(_ file: URL) -> Bool
+    /// 与日志属于同一份数据的附属文件，例如 SQLite 的 -wal，以及反向查找。默认没有。
+    func companions(of file: URL) -> [URL]
+    func owner(ofCompanion file: URL) -> URL?
     /// 从上次的位置继续解析，返回新事件和新位置。同一输入重复解析，结果必须相同。
     func parse(_ file: URL, from cursor: LogCursor?) throws -> ParsedBatch
     /// 读到这个位置时会话所处的状态。不支持时返回 nil。
@@ -336,20 +341,26 @@ Claude 和 Antigravity 的查询本身都不消耗 token（实测，返回的用
 
 #### Antigravity
 
-- 位置：`~/.gemini/antigravity-cli/conversations/*.db`、`~/.gemini/antigravity-acp/conversations/*.db`、`~/.gemini/antigravity/conversations/*.db`。
-- 以只读方式打开 SQLite，读取 `gen_metadata` 表的 `data` 字段。监听时要包含 `-wal` 文件。
-- `data` 是未公开的 protobuf，字段参考 CodexBar 的解析结果：
+- 位置：`~/.gemini/{antigravity-cli,antigravity-acp,antigravity}/conversations/*.db`，以及 T3 Code 为每个账号单独建立的 `~/.t3/userdata/providers/antigravity/*/antigravity-acp/conversations/*.db`。
+- 每个会话一个 SQLite 文件，内容是未公开的 protobuf。以下结论用本机 139 个会话、4796 次响应核对过（实测）。
 
-  | 路径 | 含义 |
+  | 位置 | 含义 |
   |---|---|
-  | `1.4.2` | 输入 token |
-  | `1.4.5` | 缓存读取 token |
-  | `1.4.9` / `1.4.10` | 推理 / 输出 token |
-  | `1.4.11` | 响应 ID |
-  | `1.9.4` | 时间戳 |
-  | `1.19` | 模型名 |
+  | `steps.metadata` 的 `1` / `6` / `8` | 开始、首字、结束时间 |
+  | `steps.metadata` 的 `9` | 本次响应的用量，字段同下 |
+  | `gen_metadata.data` 的 `1.4` | 用量：`1` 模型编号，`2` 输入，`3` 输出（含推理），`4` 缓存写入，`5` 缓存读取，`9` 推理，`10` 正文，`11` 响应 ID |
+  | `gen_metadata.data` 的 `1.19` | 模型名 |
+  | `trajectory_metadata_blob.data` 的 `1.1` | 工作目录 |
 
-- 待验证：本机的会话库还没有生成记录，以上字段、推理 token 是否计入输出、能否算出耗时，都需要真实数据确认。确认之前，界面显示“暂无数据”。
+- `9 + 10 = 3` 在全部记录中成立；两张表按响应 ID 对应，各项用量完全一致。用量和时间取自 `steps`，模型名取自 `gen_metadata`。
+- 压缩上下文的请求（`step_type` 23）只在 `steps` 里有，按模型编号找模型名。
+- `step_type`：14 用户输入，15 模型响应，17 出错，23 压缩上下文，132 工具。`status`：3 完成，6 取消，7 失败。
+- 模型名要去掉 `-high` 等推理强度后缀才能查到价格。`gemini-4-neon-c` 与 `gemini-4-neon` 的模型编号相同，按后者计价。
+- 会话进行中时新内容先写入 `-wal`。主文件和 `-wal` 作为同一个会话处理：任何一个变化都重新解析，记录只归属主文件。
+- `-wal` 为空时主文件不会变化，用 `immutable=1` 打开，不加锁，读完核对期间没有写入；其他情况用普通只读方式，全部查询放在一个读事务里。不修改对方的数据，但后一种方式 SQLite 可能更新用于协调的 `-shm`。
+- T3 Code 的账号目录会增加，所以监听它们的上级目录。
+- FSEvents 要等写入方关闭文件才会通知（实测），而 `-wal` 在会话期间一直打开。所以对一天内修改过的文件另用 kqueue 监听，最多 48 个，对三家都有效。
+- 会话状态由最后一步推断，还没有在进行中的真实会话上验证。
 
 ### 7.3 存储
 
@@ -434,7 +445,7 @@ tok/min = 全部 token ÷ 响应耗时（秒）× 60
 |---|---|---|
 | Claude | 同一文件中最近一条 `api-request` 的时间 | 该消息最后一个内容块的时间 |
 | Codex | 最近一条任务开始或工具返回的时间 | `token_usage_record` 的时间 |
-| Antigravity | 待验证 | 待验证 |
+| Antigravity | `steps` 的开始时间 | `steps` 的结束时间 |
 
 - 这是包含排队和首字等待的端到端速率，不是模型的解码速度。Codex 的开始时间是推算的，两家不宜直接比较。
 - 旧版 Claude 日志如果没有 `api-request`，改用上一条用户消息或工具结果的时间。
@@ -487,15 +498,15 @@ tok/min = 全部 token ÷ 响应耗时（秒）× 60
 - 窗口不获取焦点，不影响正在输入的程序。
 - 窗口大小跟随内容：变大时先放大窗口再播放动画，变小时等动画结束再收紧，避免透明区域长时间挡住点击。
 - 光球动画由 Core Animation 执行。实测正式版收起并计时时，20 秒内 CPU 时间为 0.08 秒。
-- 背景从上到下由全黑过渡到玻璃。macOS 26 起使用 Liquid Glass，旧系统使用 `NSVisualEffectView`；开启“降低透明度”时改为不透明。
+- 背景是整块深色毛玻璃（`NSVisualEffectView`），只在顶部留一段黑色与刘海衔接。上面压暗一层，后面是纯白窗口时，次要文字的对比度仍在 4.5:1 以上。开启“降低透明度”时改为不透明。
 
 ### 10.2 面板内容
 
 灵动岛和菜单栏面板共用 `BoardView`。内容只在打开时创建。打开时有会话则显示会话页，否则直接显示用量总览。
 
 - **会话页**：每个会话一张卡片，显示标题、状态、项目、模型、时长、速率和累计 token，最多 5 张。标题来自 Claude 日志和 Codex 的 `session_index.jsonl`，没有时用项目名代替。底部是今日等价成本。
-- **用量总览**：各家额度圆环（外环 5 小时，内环每周，中间是较紧张的一个），以及 token 与成本合计、来源占比、活动图。每家最多显示两组额度，全部窗口在单个工具的页面里。
-- **单个工具**：全部额度窗口、token 合计、缓存命中率、近 30 天成本、活动图。Antigravity 没有本地用量数据，只显示额度。
+- **用量总览**：各家额度圆环（外环 5 小时，内环每周，中间是较紧张的一个），以及 token 与成本合计、来源占比、活动图。每家最多显示两组额度，Antigravity 只显示自己的 Gemini 额度，不显示 Claude 和 GPT 的那一组；全部窗口在单个工具的页面里。
+- **单个工具**：全部额度窗口、token 合计、缓存命中率、近 30 天成本、活动图。
 - 成本全部未定价时显示“未定价”，部分未定价时在金额后加“+”，悬停说明次数。
 - 统计固定使用公历和当前时区，不受系统日历设置影响。启用的工具、日期或时区变化后，旧统计立即失效并重新读取。
 - 活动图按有用量的日子的四分位划分深浅，可以切换为每周和累计。图表悬停时显示具体数值。
@@ -573,7 +584,7 @@ tok/min = 全部 token ÷ 响应耗时（秒）× 60
 
 - 已完成：阶段 1、2、3，以及灵动岛改版（会话页、用量总览、单个工具页）。
 - 下一步：阶段 4 剩下的明细表和价格页面。总览和趋势已经放进灵动岛。
-- 还没有真机验证：灵动岛在外接屏、合盖、全屏和多个桌面空间下的表现，Codex 断网、Antigravity 未登录、Codex 的速率显示延迟、真实的睡眠唤醒。
+- 还没有真机验证：灵动岛在外接屏、合盖、全屏和多个桌面空间下的表现，Codex 断网、Antigravity 未登录、Antigravity 会话进行中的状态、Codex 的速率显示延迟、真实的睡眠唤醒。
 - 可选改进：用 `cost-state` 补上 Claude 日志没有记录的后台请求成本（约 8%）。是否要做还没有决定。
 
 ### 阶段 1：骨架与额度
@@ -635,7 +646,7 @@ tok/min = 全部 token ÷ 响应耗时（秒）× 60
 
 ### 阶段 5：完善
 
-- [ ] Antigravity 会话解析，需要先产生真实会话数据
+- [x] Antigravity 会话解析
 - [ ] 额度提醒（开机启动已在基础设置中完成）
 - [ ] 性能测量，补充使用说明和第三方许可
 

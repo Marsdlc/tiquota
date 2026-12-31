@@ -94,8 +94,12 @@ struct LiveTracker {
                   abs(now.timeIntervalSince(event.endedAt)) <= Self.freshness else { continue }
             let duration = event.endedAt.timeIntervalSince(startedAt)
             guard duration >= Self.minimumDuration else { continue }
-            // 同一响应分几次读到时，用键覆盖，不会重复计算
-            samples[SampleKey(provider: event.provider, key: event.key)] = Sample(
+            // 同一响应分几次读到时，用键覆盖，不会重复计算。
+            // 内容没有变化说明只是重新读了一遍文件，不能延长有效期
+            let key = SampleKey(provider: event.provider, key: event.key)
+            if let old = samples[key], old.output == event.tokens.output, old.total == event.tokens.total,
+               old.duration == duration { continue }
+            samples[key] = Sample(
                 session: .init(provider: event.provider, sessionID: event.sessionID),
                 projectPath: event.projectPath, model: event.model,
                 output: event.tokens.output, total: event.tokens.total, duration: duration, receivedAt: now)

@@ -23,6 +23,7 @@ public struct ScanReport: Sendable, Equatable {
 public actor LogIngestor {
     /// 弥补漏掉的文件事件
     static let fullScanInterval: TimeInterval = 10 * 60
+    static let openFileDuration: TimeInterval = 86_400
     /// 每批处理的文件数。两批之间可以先处理刚刚变化的文件。
     static let batchSize = 12
 
@@ -45,6 +46,8 @@ public actor LogIngestor {
     private var lastJob: Task<ScanReport, any Error>?
     /// 目前仍无法读取的文件，成功读取或文件删除后移除
     public private(set) var unreadableFiles: Set<String> = []
+    /// 每个监听者上次得知的无法读取的文件
+    private var reportedUnreadable: [UUID: Set<String>] = [:]
     private var liveHandlers: [UUID: @Sendable (LiveUpdate) async -> Void] = [:]
 
     public init(sources: [any SessionLogSource], store: UsageStore, catalog: PricingCatalog) {
@@ -83,21 +86,29 @@ public actor LogIngestor {
     ) async {
         let id = UUID()
         liveHandlers[id] = onLive
-        defer { liveHandlers[id] = nil }
+        defer {
+            liveHandlers[id] = nil
+            reportedUnreadable[id] = nil
+        }
+
+        let (changes, continuation) = AsyncStream.makeStream(of: Set<String>.self)
+        let openFiles = OpenFileWatcher { continuation.yield($0) }
 
         @Sendable func report(_ scan: () async throws -> ScanReport) async {
             do {
                 let result = try await scan()
-                if result.parsedFiles > 0 || !result.failedFiles.isEmpty { onScan(.success(result)) }
+                // 无法读取的文件被删除后也要通知，否则提醒会一直留着
+                let unreadableChanged = await unreadableChanged(for: id)
+                openFiles.watch(await recentFiles())
+                if result.parsedFiles > 0 || !result.failedFiles.isEmpty || unreadableChanged { onScan(.success(result)) }
             } catch {
                 onScan(.failure(error))
             }
         }
 
-        let (changes, continuation) = AsyncStream.makeStream(of: Set<String>.self)
         let (rescans, rescan) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
         // 先开始监听再扫描，避免漏掉两者之间的变化
-        let watcher = DirectoryWatcher(directories: roots.map(\.path)) { change in
+        let watcher = DirectoryWatcher(directories: watchedDirectories.map(\.path)) { change in
             switch change {
             case .files(let paths): continuation.yield(paths)
             case .needsFullScan: rescan.yield()
@@ -124,10 +135,31 @@ public actor LogIngestor {
         withExtendedLifetime(watcher) {}
     }
 
+    /// 一天之内修改过的文件，最近的在前，可能还在被写入。
+    ///
+    /// 有附属文件时只监听附属文件。SQLite 的主文件不能额外打开：关闭时会解除本进程持有的文件锁。
+    private func recentFiles() -> [String] {
+        let recent = Date().timeIntervalSince1970 - Self.openFileDuration
+        let sources = Dictionary(sources.map { ($0.provider, $0) }, uniquingKeysWith: { first, _ in first })
+        return (records ?? [:]).values.filter { $0.modifiedAt > recent }
+            .sorted { $0.modifiedAt > $1.modifiedAt }.prefix(OpenFileWatcher.maximumFiles)
+            .flatMap { record in
+                let companions = sources[record.provider]?.companions(of: URL(filePath: record.path)) ?? []
+                return companions.isEmpty ? [record.path] : companions.map(\.path)
+            }
+    }
+
+    private func unreadableChanged(for id: UUID) -> Bool {
+        let old = reportedUnreadable.updateValue(unreadableFiles, forKey: id) ?? []
+        return old != unreadableFiles
+    }
+
     private func scan(paths: Set<String>) async throws -> ScanReport {
         let files = sources.flatMap { source -> [(any SessionLogSource, String)] in
             let roots = Self.realRoots(of: source).map { $0.path + "/" }
-            return paths.filter { path in
+            // 附属文件变化时处理它所属的日志。两者同时变化也只处理一次
+            let logs = Set(paths.map { source.owner(ofCompanion: URL(filePath: $0))?.path ?? $0 })
+            return logs.filter { path in
                 source.canParse(URL(filePath: path)) && roots.contains { path.hasPrefix($0) }
             }.map { (source, $0) }
         }
@@ -138,7 +170,7 @@ public actor LogIngestor {
     private func processInBatches(
         _ files: [(any SessionLogSource, String)], restoresActivity: Bool
     ) async throws -> ScanReport {
-        let sorted = files.map { (file: $0, modifiedAt: Self.modificationTime($0.1)) }
+        let sorted = files.map { (file: $0, modifiedAt: Self.version(of: $0.1, source: $0.0)?.modifiedAt ?? 0) }
             .sorted { $0.modifiedAt > $1.modifiedAt }.map(\.file)
         var report = ScanReport()
         for start in stride(from: 0, to: sorted.count, by: Self.batchSize) {
@@ -168,6 +200,9 @@ public actor LogIngestor {
         var updated = known
         var report = ScanReport(files: files.count)
         let candidates = files.compactMap { Self.candidate($0.1, source: $0.0, known: known[$0.1]) }
+        for (_, path) in files where unreadableFiles.contains(path) && access(path, F_OK) != 0 {
+            unreadableFiles.remove(path)
+        }
 
         if restoresActivity, !liveHandlers.isEmpty {
             // 有新内容的文件等解析后再上报，否则会先显示一个过时的状态
@@ -252,10 +287,7 @@ public actor LogIngestor {
     private static func candidate(
         _ path: String, source: any SessionLogSource, known: LogFileRecord?
     ) -> Candidate? {
-        var info = stat()
-        guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
-        let inode = UInt64(info.st_ino), size = Int64(info.st_size)
-        let modifiedAt = Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9
+        guard let (inode, size, modifiedAt) = version(of: path, source: source) else { return nil }
         var cursor: LogCursor?
         var replacing = false
         if let known {
@@ -277,17 +309,30 @@ public actor LogIngestor {
 
     // MARK: - 目录
 
-    private static func modificationTime(_ path: String) -> Double {
-        var info = stat()
-        guard stat(path, &info) == 0 else { return 0 }
-        return Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9
+    /// 用来判断日志是否变化，包含附属文件：大小取总和，修改时间取最新的。
+    private static func version(
+        of path: String, source: any SessionLogSource
+    ) -> (inode: UInt64, size: Int64, modifiedAt: Double)? {
+        func read(_ path: String) -> stat? {
+            var info = stat()
+            return stat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG ? info : nil
+        }
+        guard let main = read(path) else { return nil }
+        let all = [main] + source.companions(of: URL(filePath: path)).compactMap { read($0.path) }
+        return (
+            UInt64(main.st_ino), all.reduce(0) { $0 + Int64($1.st_size) },
+            all.map { Double($0.st_mtimespec.tv_sec) + Double($0.st_mtimespec.tv_nsec) / 1e9 }.max() ?? 0)
     }
 
-    private var roots: [URL] { sources.flatMap(Self.realRoots) }
+    private var watchedDirectories: [URL] {
+        sources.flatMap { Self.realPaths($0.watchedDirectories) }
+    }
 
     /// FSEvents 返回的是真实路径，所以目录也统一解析成真实路径。
-    private static func realRoots(of source: any SessionLogSource) -> [URL] {
-        source.roots.map { root in
+    private static func realRoots(of source: any SessionLogSource) -> [URL] { realPaths(source.roots) }
+
+    private static func realPaths(_ directories: [URL]) -> [URL] {
+        directories.map { root in
             guard let resolved = realpath(root.path, nil) else { return root }
             defer { free(resolved) }
             return URL(filePath: String(cString: resolved), directoryHint: .isDirectory)

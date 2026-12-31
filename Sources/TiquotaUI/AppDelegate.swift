@@ -28,6 +28,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         updateStatusItem()
         panel?.onClose = { [weak self] in self?.statusItem?.button?.highlight(false) }
         Task {
+            #if DEBUG
+            if let path = ProcessInfo.processInfo.environment["TIQUOTA_BACKDROP"] { showBackdrop(path) }
+            #endif
             await model.start()
             #if DEBUG
             // 开发时自动打开面板并固定，方便截图核对：panel 为菜单栏面板，其他值为灵动岛
@@ -52,6 +55,25 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             #endif
         }
     }
+
+    #if DEBUG
+    private var backdrop: NSWindow?
+
+    /// 开发时在灵动岛后面垫一张图，核对毛玻璃效果时就不会截到其他窗口。
+    private func showBackdrop(_ path: String) {
+        guard let screen = NSScreen.screens.first, let image = NSImage(contentsOfFile: path) else { return }
+        let frame = NSRect(x: screen.frame.midX - 360, y: screen.frame.maxY - 720, width: 720, height: 720)
+        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        let view = NSImageView(image: image)
+        view.imageScaling = .scaleAxesIndependently
+        window.contentView = view
+        window.level = NSWindow.Level(NSWindow.Level.mainMenu.rawValue + 2)
+        window.isReleasedWhenClosed = false
+        window.setFrame(frame, display: true)
+        window.orderFrontRegardless()
+        backdrop = window
+    }
+    #endif
 
     /// 应用已在运行时再次双击，直接打开设置。
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {

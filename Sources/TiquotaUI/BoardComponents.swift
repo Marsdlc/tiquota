@@ -17,7 +17,7 @@ extension PanelContent.Level {
 
 extension ShapeStyle where Self == Color {
     /// 面板始终是深色，次要文字用固定的透明度
-    static var dimmed: Color { .white.opacity(0.64) }
+    static var dimmed: Color { .white.opacity(0.74) }
 }
 
 /// 剩余额度的圆环。未知时只显示底环。
@@ -80,24 +80,34 @@ enum EdgeHighlight {
         colors: [.white.opacity(0.32), .white.opacity(0.1)], startPoint: .top, endPoint: .bottom)
 }
 
-/// 面板的背景：上方全黑，与刘海融为一体；越往下越透出后面的玻璃。
+/// 面板的背景：整块深色毛玻璃。
 struct BoardBackground<S: InsettableShape>: View {
     let shape: S
     var isExpanded = true
+    /// 顶部留一段黑色，与刘海融为一体。菜单栏面板不需要
+    var blendsWithNotch = true
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
-        ZStack {
-            if isExpanded, !reduceTransparency { GlassLayer(shape: shape) }
+        ZStack(alignment: .top) {
             if isExpanded {
-                shape.fill(LinearGradient(
-                    stops: [
-                        .init(color: .black, location: 0), .init(color: .black, location: 0.16),
-                        .init(color: .black.opacity(reduceTransparency ? 1 : 0.84), location: 0.5),
-                        .init(color: reduceTransparency ? Color(hex: 0x16161E) : Color(hex: 0x12121C).opacity(0.6), location: 1),
-                    ], startPoint: .top, endPoint: .bottom))
+                if reduceTransparency {
+                    shape.fill(Color(hex: 0x16161E))
+                } else {
+                    FrostedGlass().clipShape(shape)
+                    // 压暗一层。后面是纯白窗口时，次要文字的对比度仍在 4.5:1 以上
+                    shape.fill(Color(hex: 0x14141E).opacity(0.5))
+                }
+                if blendsWithNotch {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .black, location: 0), .init(color: .black, location: 0.34),
+                            .init(color: .black.opacity(0.45), location: 0.64), .init(color: .black.opacity(0), location: 1),
+                        ], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 100)
+                }
                 shape.strokeBorder(LinearGradient(
-                    colors: [.white.opacity(0), .white.opacity(0.12), .white.opacity(0.32)],
+                    colors: [.white.opacity(blendsWithNotch ? 0 : 0.3), .white.opacity(0.16), .white.opacity(0.34)],
                     startPoint: .top, endPoint: .bottom), lineWidth: 0.7)
             }
             // 始终存在，才能跟着面板一起缩小。收起时立即变黑，否则与上面的渐变交替时会发灰，
@@ -108,25 +118,16 @@ struct BoardBackground<S: InsettableShape>: View {
     }
 }
 
-private struct GlassLayer<S: InsettableShape>: View {
-    let shape: S
-
-    var body: some View {
-        if #available(macOS 26.0, *) {
-            Color.clear.glassEffect(.regular, in: shape)
-        } else {
-            BlurView().clipShape(shape)
-        }
+/// 模糊窗口后面的内容。各版本系统的效果一致，后面的文字会完全模糊，不干扰阅读。
+private struct FrostedGlass: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .hudWindow
+        view.blendingMode = .behindWindow
+        // 窗口不在前台时也保持毛玻璃
+        view.state = .active
+        view.appearance = NSAppearance(named: .darkAqua)
+        return view
     }
-
-    private struct BlurView: NSViewRepresentable {
-        func makeNSView(context: Context) -> NSVisualEffectView {
-            let view = NSVisualEffectView()
-            view.material = .hudWindow
-            view.blendingMode = .behindWindow
-            view.state = .active
-            return view
-        }
-        func updateNSView(_ view: NSVisualEffectView, context: Context) {}
-    }
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
 }

@@ -9,7 +9,7 @@ public struct SQLiteError: Error, Sendable, CustomStringConvertible {
     var isBusy: Bool { code & 0xFF == SQLITE_BUSY }
 }
 
-enum SQLiteValue {
+package enum SQLiteValue {
     case null
     case integer(Int64)
     case real(Double)
@@ -20,17 +20,17 @@ enum SQLiteValue {
     static func optional(_ value: String?) -> SQLiteValue { value.map { .text($0) } ?? .null }
 }
 
-/// SQLite 的最小封装。不是线程安全的，只在 `UsageStore` 内部使用。
-final class SQLiteDatabase {
-    struct Row {
+/// SQLite 的最小封装。不是线程安全的，不能跨任务共享。
+package final class SQLiteDatabase {
+    package struct Row {
         fileprivate let statement: OpaquePointer
 
         func isNull(_ index: Int32) -> Bool { sqlite3_column_type(statement, index) == SQLITE_NULL }
-        func int(_ index: Int32) -> Int64 { sqlite3_column_int64(statement, index) }
+        package func int(_ index: Int32) -> Int64 { sqlite3_column_int64(statement, index) }
         func double(_ index: Int32) -> Double { sqlite3_column_double(statement, index) }
-        func text(_ index: Int32) -> String { sqlite3_column_text(statement, index).map { String(cString: $0) } ?? "" }
+        package func text(_ index: Int32) -> String { sqlite3_column_text(statement, index).map { String(cString: $0) } ?? "" }
         func optionalText(_ index: Int32) -> String? { isNull(index) ? nil : text(index) }
-        func blob(_ index: Int32) -> Data {
+        package func blob(_ index: Int32) -> Data {
             guard let bytes = sqlite3_column_blob(statement, index) else { return Data() }
             return Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, index)))
         }
@@ -41,9 +41,22 @@ final class SQLiteDatabase {
     private let handle: OpaquePointer
     private var statements: [String: OpaquePointer] = [:]
 
-    init(path: String) throws {
+    convenience init(path: String) throws {
+        try self.init(path, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+    }
+
+    /// 只读打开其他程序的数据库。
+    /// - Parameter isImmutable: 视为不会变化的文件，不加锁
+    convenience init(readOnly file: URL, isImmutable: Bool) throws {
+        // 路径里的 `?`、`#`、`%` 在 URI 里有特殊含义
+        let path = file.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? file.path
+        try self.init(
+            "file:\(path)?" + (isImmutable ? "immutable=1" : "mode=ro"), flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_URI)
+    }
+
+    private init(_ path: String, flags: Int32) throws {
         var handle: OpaquePointer?
-        let code = sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, nil)
+        let code = sqlite3_open_v2(path, &handle, flags | SQLITE_OPEN_NOMUTEX, nil)
         guard code == SQLITE_OK, let handle else {
             let message = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "无法打开"
             sqlite3_close_v2(handle)
@@ -57,6 +70,11 @@ final class SQLiteDatabase {
     deinit {
         for statement in statements.values { sqlite3_finalize(statement) }
         sqlite3_close_v2(handle)
+    }
+
+    package func hasTables(_ names: [String]) throws -> Bool {
+        let existing = Set(try query("SELECT name FROM sqlite_master WHERE type = 'table'") { $0.text(0) })
+        return existing.isSuperset(of: names)
     }
 
     var lastInsertID: Int64 { sqlite3_last_insert_rowid(handle) }
@@ -73,7 +91,7 @@ final class SQLiteDatabase {
         return Int(sqlite3_changes(handle))
     }
 
-    func query<T>(_ sql: String, _ values: [SQLiteValue] = [], _ transform: (Row) throws -> T) throws -> [T] {
+    package func query<T>(_ sql: String, _ values: [SQLiteValue] = [], _ transform: (Row) throws -> T) throws -> [T] {
         let statement = try prepare(sql)
         defer {
             sqlite3_reset(statement)

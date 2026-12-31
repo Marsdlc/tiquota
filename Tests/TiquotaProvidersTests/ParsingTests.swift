@@ -166,8 +166,13 @@ private let now = date("2026-12-30T12:00:00Z")
             {"id":"3p-weekly","window":"weekly","reset_time":"0001-01-01T00:00:00Z"},
             {"id":"3p-other","name":"Other","window":"custom","remaining_fraction":0,"disabled":true}]}]}}}
             """
-        let windows = try #require(AntigravityQuotaSource.parse(Data(json.utf8), now: now)).windows
-        #expect(windows.map(\.id) == ["gemini-5h", "gemini-weekly", "3p-weekly", "3p-other"])
+        // 只保留 Antigravity 自己的 Gemini 额度，剩下一组时不再需要分组名称
+        let own = try #require(AntigravityQuotaSource.parse(Data(json.utf8), now: now)).windows
+        #expect(own.map(\.id) == ["gemini-5h", "gemini-weekly"] && own.allSatisfy { $0.group == nil })
+        // 编号认不出来时全部保留
+        let renamed = json.replacing("gemini-weekly", with: "g-weekly").replacing("gemini-5h", with: "g-5h")
+        let windows = try #require(AntigravityQuotaSource.parse(Data(renamed.utf8), now: now)).windows
+        #expect(windows.map(\.id) == ["g-5h", "g-weekly", "3p-weekly", "3p-other"])
         #expect(windows.map(\.usedPercent) == [0, 25, nil, nil])
         #expect(windows.map(\.label) == ["5 小时", "每周", "每周", "Other"])
         #expect(windows[1].resetsAt == date("2027-01-02T16:41:01Z"))

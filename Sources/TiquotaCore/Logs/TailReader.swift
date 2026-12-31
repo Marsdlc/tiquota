@@ -56,6 +56,9 @@ public struct TailReader: Sendable {
 extension LogReader {
     /// 读取位置之前最多 1 KB 内容的摘要，用来发现文件被原地重写。
     static func fingerprint(of path: String, before offset: Int64) -> Data? {
+        // 没有内容可比较时不打开文件。对正在使用的 SQLite 文件多一次打开和关闭，
+        // 会解除本进程其他连接持有的文件锁
+        guard offset > 0 else { return Data() }
         let fd = open(path, O_RDONLY | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
