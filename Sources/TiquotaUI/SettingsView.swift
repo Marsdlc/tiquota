@@ -91,7 +91,13 @@ private struct GeneralSettings: View {
             SettingsToggle(
                 "登录时自动启动", detail: loginError, isOn: Binding(get: { launchesAtLogin }, set: setLaunchAtLogin))
         }
+        Text(Self.version).textSelection(.enabled)
+            .font(.system(size: 11)).foregroundStyle(.dimmed).padding(.horizontal, 6)
     }
+
+    /// 打包时写入的完整版本，例如 `0.2.0`，或者带有提交编号的 `0.2.0-3-g1a2b3c4`
+    private static let version = (Bundle.main.object(forInfoDictionaryKey: "TiquotaRevision") as? String)
+        .map { "Tiquota \($0)" } ?? "Tiquota 开发版"
 
     private func setLaunchAtLogin(_ enabled: Bool) {
         do {

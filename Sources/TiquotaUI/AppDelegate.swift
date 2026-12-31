@@ -4,7 +4,7 @@ import TiquotaCore
 
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let model = AppModel()
+    private let model: AppModel
     private var statusItem: StatusItemController?
     private var panel: PanelController?
     private var island: IslandController?
@@ -13,7 +13,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var details = DetailWindowController(model: model)
     private lazy var settings = SettingsWindowController(model: model, notifier: notifier)
 
-    public override init() { super.init() }
+    public override init() {
+        // 直接运行编译出的程序时没有标识，不读取正式版的设置
+        if Bundle.main.bundleIdentifier != nil { AppSettings.migrate(to: .standard) }
+        model = AppModel()
+        super.init()
+    }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         // 只保留一个实例，否则菜单栏会出现两个图标

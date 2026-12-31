@@ -72,6 +72,15 @@ public struct AppSettings: Codable, Equatable, Sendable {
 
     private static let key = "settings"
 
+    /// 应用标识改名前保存的内容，只补上新标识下还没有的。只执行一次，否则以后清除的设置又会恢复。
+    static func migrate(from oldIdentifier: String = "local.tiquota.app", to defaults: UserDefaults) {
+        guard !defaults.bool(forKey: "hasMigrated") else { return }
+        defaults.set(true, forKey: "hasMigrated")
+        for (key, value) in defaults.persistentDomain(forName: oldIdentifier) ?? [:] where defaults.object(forKey: key) == nil {
+            defaults.set(value, forKey: key)
+        }
+    }
+
     static func load(from defaults: UserDefaults) -> AppSettings {
         defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(AppSettings.self, from: $0) } ?? AppSettings()
     }

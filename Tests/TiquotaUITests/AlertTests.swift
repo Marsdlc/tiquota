@@ -143,6 +143,27 @@ private func content(_ kind: QuotaAlert.Kind, used: Double, resets: TimeInterval
         }
     }
 
+    @Test func 改名后保留原来的设置() async throws {
+        try await with { old in
+            try await with { defaults in
+                let name = "tiquota-old-\(UUID().uuidString)"
+                defer { old.removePersistentDomain(forName: name) }
+                var settings = AppSettings()
+                settings.alertThresholds = [50]
+                old.setPersistentDomain(["settings": try JSONEncoder().encode(settings), "other": 1], forName: name)
+                defaults.set(2, forKey: "other")
+                AppSettings.migrate(from: name, to: defaults)
+                #expect(AppSettings.load(from: defaults) == settings)
+                // 新标识下已有的不覆盖
+                #expect(defaults.integer(forKey: "other") == 2)
+                // 之后清除设置，不会再恢复成旧的
+                defaults.removeObject(forKey: "settings")
+                AppSettings.migrate(from: name, to: defaults)
+                #expect(AppSettings.load(from: defaults) == AppSettings())
+            }
+        }
+    }
+
     @Test func 长时间没有会话时休眠() async throws {
         try await with { defaults in
             let model = makeModel(defaults)

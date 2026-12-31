@@ -31,7 +31,7 @@ Tiquota 是一个 macOS 原生菜单栏应用，用来查看 AI 编程工具的�
 
 | 事项 | 默认值 |
 |---|---|
-| 使用方式 | 自用，本地 ad-hoc 签名。对外分发需要 Apple 开发者账号做签名和公证 |
+| 使用方式 | 自用，偶尔发给朋友，使用本地证书签名。对外分发需要 Apple 开发者账号做签名和公证 |
 | 最低系统版本 | macOS 14 |
 | 构建工具 | 不装 Xcode，使用 Command Line Tools 和 SwiftPM |
 | 界面语言 | 简体中文，文案集中管理，方便以后加语言 |
@@ -584,10 +584,19 @@ tok/min = 全部 token ÷ 响应耗时（秒）× 60
 | `tiquotactl live [工具…]` | 实时显示活跃会话和速率 |
 | `tiquotactl prices [模型…]` | 查看价格，`--update` 立即更新 |
 | `scripts/update-pricing.sh` | 更新随应用打包的备用价格 |
-| `scripts/bundle.sh` | 生成 `dist/Tiquota.app` 并做 ad-hoc 签名；加 `--no-logos` 时不打包各家标志 |
+| `scripts/bundle.sh` | 生成 `dist/Tiquota.app` 并签名；加 `--no-logos` 时不打包各家标志 |
+| `scripts/install.sh` | 打包并安装到 `/Applications`，替换旧版后重新打开 |
+| `scripts/dmg.sh` | 生成 `dist/Tiquota-<版本>.dmg` |
+| `scripts/release.sh <版本>` | 运行测试、打标签、生成 DMG，推送并上传到 GitHub Releases |
 | `scripts/reconcile.sh` | 用本机真实日志对账，只输出汇总数字 |
 
 应用设置 `LSUIElement = true`，不在程序坞显示。因为要读取其他工具的目录并启动 CLI，所以不启用 App Sandbox，也就不能上架 Mac App Store。
+
+**签名**：`scripts/signing.sh` 在首次打包时生成一张本地证书，放在 `~/Library/Application Support/Tiquota Signing` 的单独钥匙串里，不改动登录钥匙串和系统信任设置。每次打包的签名身份相同，系统会认作同一个应用。删除这个文件夹后会生成新证书，通知权限可能要重新授权。它不受 Apple 信任，别人首次打开时仍要手动放行；要避免拦截，需要 Developer ID 签名和公证。
+
+**版本号**：取自最近的 `v*` 标签，构建号为提交总数。完整版本写入 `Info.plist` 的 `TiquotaRevision`，不在标签上时带有之后的提交数和编号，显示在设置的“通用”页底部。
+
+**应用标识**：原来是 `local.tiquota.app`，现在是 `io.github.marsdlc.tiquota`。首次启动时复制旧标识下的设置，数据库位置不变。
 
 ### 11.2 测试要求
 

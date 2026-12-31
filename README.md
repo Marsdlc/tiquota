@@ -11,13 +11,21 @@
 需要 macOS 14 或更高版本。编译需要 Command Line Tools 和 macOS 26.5 SDK，不需要安装 Xcode。
 
 ```bash
-scripts/bundle.sh
-open dist/Tiquota.app
+scripts/install.sh
 ```
 
-可以把 `dist/Tiquota.app` 拖到“应用程序”文件夹。更新时先退出正在运行的 Tiquota，再打开新版。数据库升级后，旧版不能再打开。
+这会编译并安装到“应用程序”文件夹，然后打开。更新时再运行一次，会自动退出旧版。数据库升级后，旧版不能再打开。当前版本显示在“设置 → 通用”底部。
 
-应用使用本地签名，没有公证，适合自己使用。
+### 发给别人
+
+```bash
+scripts/dmg.sh              # 生成 dist/Tiquota-<版本>.dmg
+scripts/release.sh 0.2.0    # 运行测试、打标签、生成 DMG，并上传到 GitHub Releases
+```
+
+安装包只支持 Apple 芯片。应用没有经过 Apple 公证，对方第一次打开时要在“系统设置 → 隐私与安全性”里点“仍要打开”，步骤写在安装包里的说明中。
+
+私有仓库的 Releases 只有协作者能下载，发给别人时直接发 DMG 文件。
 
 ## 使用
 
