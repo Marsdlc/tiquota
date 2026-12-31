@@ -16,12 +16,35 @@ struct PhaseOrb: View {
             .accessibilityHidden(true)
     }
 
-    /// 顶部的高光和一圈反光，让光球像玻璃做的
+    /// 透明玻璃球：没有描边，只有边缘柔和的折光、左上的高光，和底部透过来的一点光
     private var gloss: some View {
-        ZStack {
-            Ellipse().fill(LinearGradient(colors: [.white.opacity(0.42), .white.opacity(0)], startPoint: .top, endPoint: .bottom))
-                .frame(width: size * 0.6, height: size * 0.28).offset(y: -size * 0.3).blur(radius: size * 0.03)
-            Circle().strokeBorder(EdgeHighlight.gradient, lineWidth: 0.8)
+        let light = Color(hex: phase.light)
+        return ZStack {
+            Circle().fill(RadialGradient(
+                stops: [
+                    .init(color: .white.opacity(0), location: 0.45), .init(color: .white.opacity(0.04), location: 0.82),
+                    .init(color: .white.opacity(0.13), location: 1),
+                ], center: .center, startRadius: 0, endRadius: size / 2))
+            Ellipse().fill(EllipticalGradient(colors: [light.opacity(phase == .idle ? 0.2 : 0.42), light.opacity(0)]))
+                .frame(width: size * 0.72, height: size * 0.26).offset(y: size * 0.36)
+            Ellipse().fill(EllipticalGradient(stops: [
+                .init(color: .white.opacity(0.7), location: 0), .init(color: .white.opacity(0.28), location: 0.45),
+                .init(color: .white.opacity(0), location: 1),
+            ]))
+            .frame(width: size * 0.42, height: size * 0.2).rotationEffect(.degrees(-26)).offset(x: -size * 0.15, y: -size * 0.28)
+        }
+        .clipShape(Circle())
+        .motion(value: phase)
+    }
+}
+
+extension SessionPhase {
+    /// 光球和光束的颜色
+    var light: Int {
+        switch self {
+        case .generating: 0xB99BFF
+        case .runningTool: 0x5FE3F5
+        case .idle: 0x8A8A94
         }
     }
 }
@@ -64,9 +87,9 @@ private final class OrbView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         base.frame = bounds
-        wave.bounds = CGRect(x: 0, y: 0, width: bounds.width * 1.4, height: bounds.height * 0.34)
+        wave.bounds = CGRect(x: 0, y: 0, width: bounds.width * 1.65, height: bounds.height * 0.54)
         wave.position = CGPoint(x: bounds.midX, y: bounds.midY)
-        ripple.bounds = CGRect(x: 0, y: 0, width: bounds.width * 1.5, height: bounds.height * 0.62)
+        ripple.bounds = CGRect(x: 0, y: 0, width: bounds.width * 1.7, height: bounds.height * 0.9)
         ripple.position = CGPoint(x: bounds.midX, y: bounds.midY - bounds.height * 0.08)
         CATransaction.commit()
         animate()
@@ -86,17 +109,19 @@ private final class OrbView: NSView {
         let isFirst = self.phase == nil
         self.phase = phase
         self.isAnimated = isAnimated
-        let (inner, outer, light): (Int, Int, Int) = switch phase {
-        case .generating: (0x4A2B96, 0x170A38, 0xB99BFF)
-        case .runningTool: (0x14647C, 0x04202B, 0x5FE3F5)
-        case .idle: (0x2E2E38, 0x1E1E26, 0x8A8A94)
+        let hex = switch phase {
+        case .generating: 0x4A2B96
+        case .runningTool: 0x14647C
+        case .idle: 0x3C3C48
         }
-        let color = NSColor(hex: light)
+        let body = NSColor(hex: hex)
+        let color = NSColor(hex: phase.light)
         CATransaction.begin()
         // 状态变化时颜色渐变，第一次直接就位
         CATransaction.setDisableActions(isFirst || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         CATransaction.setAnimationDuration(0.35)
-        base.colors = [NSColor(hex: inner).cgColor, NSColor(hex: outer).cgColor]
+        // 半透明，能看到后面的卡片
+        base.colors = [0.5, 0.32, 0.18].map { body.withAlphaComponent($0).cgColor }
         // 中间接近白色，向两端变成状态的颜色
         let core = phase == .idle ? color : color.blended(withFraction: 0.6, of: .white) ?? color
         wave.colors = [core.cgColor, color.withAlphaComponent(0.85).cgColor, color.withAlphaComponent(0).cgColor]

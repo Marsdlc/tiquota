@@ -228,10 +228,12 @@ private struct SessionCard: View {
             .lineLimit(1)
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
+        // 悬停时只提亮背景。不能对整张卡片用 `brightness`：加上和去掉滤镜时，系统会重新挂载光球，动画就会从头开始
+        .background { Self.shape.fill(.white.opacity(isHovering ? 0.03 : 0)).motion(Motion.quick, value: isHovering) }
+        .background { PhaseStream(phase: session.phase, outputPerSecond: session.outputPerSecond).clipShape(Self.shape) }
         .background { background.clipShape(Self.shape).motion(value: session.phase) }
         .overlay(Self.shape.strokeBorder(EdgeHighlight.gradient(rim).opacity(isIdle ? 0.6 : 1.2), lineWidth: 0.8).motion(value: session.phase))
         .contentShape(Self.shape)
-        .brightness(isHovering ? 0.025 : 0).motion(Motion.quick, value: isHovering)
         .onHover { isHovering = $0 }
         .help(session.help)
         .accessibilityElement(children: .combine)

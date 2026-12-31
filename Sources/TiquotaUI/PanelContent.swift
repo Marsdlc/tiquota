@@ -77,6 +77,8 @@ struct PanelContent: Equatable {
         let elapsed: String?
         let rate: String?
         let isRateActive: Bool
+        /// 最近的输出速率，决定光束的快慢。过期后保留最后的数值，避免生成较长的内容时忽快忽慢
+        let outputPerSecond: Double?
         let tokens: String?
         let help: String
 
@@ -406,7 +408,7 @@ struct DisplayInput {
             project: title == nil ? nil : project, model: session.model.map(DisplayText.modelName),
             elapsed: session.phase == .idle ? nil : DisplayText.elapsed(since: session.since, now: now),
             rate: session.rate.map { DisplayText.rate($0, unit: settings.rateUnit) },
-            isRateActive: session.rate?.isActive == true,
+            isRateActive: session.rate?.isActive == true, outputPerSecond: session.rate?.outputPerSecond,
             tokens: sessionTokens[session.id].map { DisplayText.tokens($0) + " tok" },
             help: [title, name, session.model, session.projectPath].compactMap { $0 }.joined(separator: "\n"))
     }
