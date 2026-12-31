@@ -7,9 +7,29 @@ public enum RateUnit: String, Codable, Sendable, CaseIterable {
     var title: String { self == .perSecond ? "tok/s" : "tok/min" }
 }
 
+/// 没有会话多久后休眠。
+enum DormancyDelay: Int, Codable, Sendable, CaseIterable {
+    case never = 0
+    case fifteenMinutes = 15
+    case thirtyMinutes = 30
+    case oneHour = 60
+    case twoHours = 120
+
+    var duration: Duration? { self == .never ? nil : .seconds(rawValue * 60) }
+
+    var title: String {
+        switch self {
+        case .never: "不休眠"
+        case .fifteenMinutes, .thirtyMinutes: "\(rawValue) 分钟后"
+        case .oneHour, .twoHours: "\(rawValue / 60) 小时后"
+        }
+    }
+}
+
 /// 用户设置。读取时缺少的字段使用默认值，方便以后增加选项。
 public struct AppSettings: Codable, Equatable, Sendable {
     var refresh = RefreshPolicy()
+    var dormancyDelay = DormancyDelay.thirtyMinutes
     var disabledProviders: Set<ProviderID> = []
     var executablePaths: [ProviderID: String] = [:]
     var showsRateInMenuBar = true
@@ -36,6 +56,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
             (try? values.decodeIfPresent(T.self, forKey: key)).flatMap { $0 } ?? fallback
         }
         refresh = read(.refresh, refresh)
+        dormancyDelay = read(.dormancyDelay, dormancyDelay)
         disabledProviders = read(.disabledProviders, disabledProviders)
         executablePaths = read(.executablePaths, executablePaths)
         showsRateInMenuBar = read(.showsRateInMenuBar, showsRateInMenuBar)

@@ -19,6 +19,8 @@ final class AppModel {
     /// 用量每次变化后加 1，明细窗口据此重新读取
     var usageVersion = 0
     var prices: PriceState?
+    /// 长时间没有会话，已暂停自动刷新额度
+    private(set) var isDormant = false
     /// 数据库无法使用时的说明，不影响额度功能
     private(set) var problem: String?
     /// 无法读取的日志文件数，大于 0 时统计不完整
@@ -35,6 +37,7 @@ final class AppModel {
         didSet {
             guard settings != oldValue else { return }
             settings.save(to: defaults)
+            updateDormancy()
             Task { await applySettings(previous: oldValue) }
         }
     }
@@ -56,6 +59,13 @@ final class AppModel {
     @ObservationIgnored private var needsTitles = false
     @ObservationIgnored private let monitor = LiveMonitor()
     @ObservationIgnored private var reconnectedAt: Date?
+    /// 从什么时候开始没有会话，有会话时为 nil
+    @ObservationIgnored private var idleSince: ContinuousClock.Instant?
+    /// 已经开始监听会话。数据库无法使用时不知道有没有会话，不能休眠
+    @ObservationIgnored private var isTrackingSessions = false
+    @ObservationIgnored private var dormancyTask: Task<Void, Never>?
+    /// 开发时缩短休眠前的等待时间，方便核对
+    @ObservationIgnored var dormancyOverride: Duration?
     /// 两种提醒方式分别记录，其中一种暂时无法显示时，不影响另一种
     @ObservationIgnored private var alerts: [AlertChannel: QuotaAlertTracker]
     /// 用来判断提醒的额度，以及已知最新的采集时间
@@ -87,7 +97,7 @@ final class AppModel {
         DisplayInput(
             providers: providers.map {
                 ProviderInfo(id: $0.id, name: $0.displayName, command: $0.command, hasUsage: $0.logs != nil)
-            }, states: states, live: live, titles: titles, sessionTokens: sessionTokens, todayCost: todayCost, problem: problem, unreadableFiles: unreadableFiles, settings: settings, now: now)
+            }, states: states, live: live, titles: titles, sessionTokens: sessionTokens, todayCost: todayCost, problem: problem, unreadableFiles: unreadableFiles, isDormant: isDormant, settings: settings, now: now)
     }
 
     // MARK: - 额度
@@ -108,8 +118,12 @@ final class AppModel {
         }
         systemEvents = SystemEvents(
             onSleep: { await scheduler.stop() },
-            // 再次开始时会补查已经到期的
-            onReady: { await scheduler.start() },
+            onReady: { [weak self] in
+                // 先判断是否休眠，再补查已经到期的
+                self?.updateDormancy()
+                await scheduler.setDormant(self?.isDormant == true)
+                await scheduler.start()
+            },
             onReconnect: { [weak self] in
                 guard let self else { return }
                 reconnectedAt = Date()
@@ -126,6 +140,44 @@ final class AppModel {
     func refresh(_ id: ProviderID) {
         guard let scheduler else { return }
         Task { await scheduler.refresh(id) }
+    }
+
+    // MARK: - 休眠
+
+    /// 根据没有会话的时长决定是否休眠。会话、设置变化和到时间后调用。
+    func updateDormancy(now: ContinuousClock.Instant = .now) {
+        dormancyTask?.cancel()
+        dormancyTask = nil
+        guard isTrackingSessions, !hasSessions else {
+            idleSince = nil
+            return setDormant(false)
+        }
+        let start = idleSince ?? now
+        idleSince = start
+        guard let delay = settings.dormancyDelay.duration else { return setDormant(false) }
+        let end = start + (dormancyOverride ?? delay)
+        setDormant(now >= end)
+        guard !isDormant else { return }
+        dormancyTask = Task { [weak self] in
+            // 这个时钟在系统睡眠时也会走，不受修改系统时间影响
+            try? await Task.sleep(until: end, clock: .continuous)
+            guard !Task.isCancelled else { return }
+            self?.updateDormancy()
+        }
+    }
+
+    private func setDormant(_ dormant: Bool) {
+        guard isDormant != dormant else { return }
+        isDormant = dormant
+        // 连续变化时，每次都以最新的状态为准
+        Task { await scheduler?.setDormant(isDormant) }
+    }
+
+    /// 打开面板时调用。休眠时额度可能已经很旧，补查一次。
+    func boardOpened() {
+        preloadReport()
+        guard isDormant, let scheduler else { return }
+        Task { await scheduler.refreshOverdue() }
     }
 
     func quotaChanged(_ state: QuotaState) {
@@ -354,9 +406,12 @@ final class AppModel {
         if !outcomes.isEmpty || retries { prices?.error = failures.isEmpty ? nil : failures.joined(separator: "\n") }
     }
 
-    private func liveChanged(_ snapshot: LiveSnapshot) {
+    /// 收到会话状态，包括开始监听时的第一次。
+    func liveChanged(_ snapshot: LiveSnapshot) {
+        isTrackingSessions = true
         let hasNewSession = !Set(snapshot.sessions.map(\.id)).isSubset(of: live.sessions.map(\.id))
         live = snapshot
+        updateDormancy()
         updateTitles()
         if hasNewSession { Task { await updateSessionTokens() } }
     }
@@ -403,7 +458,7 @@ final class AppModel {
     }
 
     /// 打开面板时提前读取，切换到用量页时高度就能一次到位。
-    func preloadReport() {
+    private func preloadReport() {
         guard report(now: Date()) == nil else { return }
         Task { await updateReport(force: true) }
     }

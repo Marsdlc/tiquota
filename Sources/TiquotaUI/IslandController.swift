@@ -214,7 +214,7 @@ final class IslandController {
         }
         pointerTask?.cancel()
         dismissAlert(shown: true)
-        model.preloadReport()
+        model.boardOpened()
         hasPointerEntered = isPointerInside
         if let page { state.board.page = page } else if !state.board.isPinned { state.board.reset(hasSessions: model.hasSessions) }
         // 先量好高度再展开，动画才能一次到位

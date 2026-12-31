@@ -170,6 +170,8 @@ struct MenuBarContent: Equatable {
     var isRateActive = false
     /// 正在计时，需要每秒更新
     var isCounting = false
+    /// 长时间没有会话，已暂停自动刷新
+    var isDormant = false
 }
 
 /// 生成显示内容所需的全部数据。
@@ -182,6 +184,7 @@ struct DisplayInput {
     var todayCost: UsageSummary?
     var problem: String?
     var unreadableFiles = 0
+    var isDormant = false
     var settings = AppSettings()
     var now = Date()
 
@@ -242,7 +245,7 @@ struct DisplayInput {
     // MARK: - 菜单栏
 
     func menuBar() -> MenuBarContent {
-        var content = MenuBarContent()
+        var content = MenuBarContent(isDormant: isDormant)
         if let row = allRows.filter({ $0.tightest != nil }).max(by: { $0.tightest!.percent! < $1.tightest!.percent! }) {
             content.percent = DisplayText.percent(row.tightest?.remaining)
             content.isStale = row.isStale
@@ -314,6 +317,9 @@ struct DisplayInput {
             DisplayText.ago(latest, now: now) + "更新"
         } else {
             ""
+        }
+        if isDormant, !content.isRefreshing {
+            content.updateNote = [content.updateNote, "休眠中"].filter { !$0.isEmpty }.joined(separator: " · ")
         }
         return content
     }

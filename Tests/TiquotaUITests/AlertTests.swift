@@ -143,6 +143,47 @@ private func content(_ kind: QuotaAlert.Kind, used: Double, resets: TimeInterval
         }
     }
 
+    @Test func 长时间没有会话时休眠() async throws {
+        try await with { defaults in
+            let model = makeModel(defaults)
+            let begin = ContinuousClock.now
+            // 还不知道有没有会话时不能休眠
+            model.updateDormancy(now: begin + .seconds(36_000))
+            #expect(!model.isDormant)
+            model.liveChanged(.empty)
+            model.updateDormancy(now: begin + .seconds(29 * 60))
+            #expect(!model.isDormant)
+            model.updateDormancy(now: begin + .seconds(31 * 60))
+            #expect(model.isDormant && model.displayInput(now: Date()).menuBar().isDormant)
+            // 有会话时立即醒来，结束后重新计时
+            func live(_ provider: ProviderID) -> LiveSnapshot {
+                LiveSnapshot(rate: nil, sessions: [LiveSession(
+                    id: .init(provider: provider, sessionID: "a"), projectPath: nil, model: nil, phase: .generating, since: Date(), rate: nil)])
+            }
+            model.liveChanged(live(.claude))
+            #expect(!model.isDormant)
+            model.updateDormancy(now: begin + .seconds(36_000))
+            #expect(!model.isDormant)
+            model.liveChanged(.empty)
+            model.updateDormancy(now: .now + .seconds(29 * 60))
+            #expect(!model.isDormant)
+            model.updateDormancy(now: .now + .seconds(31 * 60))
+            #expect(model.isDormant)
+            // 关闭后醒来
+            model.settings.dormancyDelay = .never
+            #expect(!model.isDormant)
+            model.updateDormancy(now: .now + .seconds(360_000))
+            #expect(!model.isDormant)
+            // 停用的工具有会话时不算
+            model.settings.dormancyDelay = .fifteenMinutes
+            model.settings.disabledProviders = [.claude]
+            model.liveChanged(live(.claude))
+            model.updateDormancy(now: .now + .seconds(16 * 60))
+            #expect(model.isDormant)
+            #expect(makeModel(defaults).settings.dormancyDelay == .fifteenMinutes)
+        }
+    }
+
     @Test func 点击开关() async throws {
         final class Box { var isOn = false }
         let box = Box()

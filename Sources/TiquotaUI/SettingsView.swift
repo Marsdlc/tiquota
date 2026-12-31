@@ -64,6 +64,12 @@ private struct GeneralSettings: View {
                     title: "刷新间隔", options: RefreshInterval.allCases.map { ($0, $0.title) },
                     selection: $model.settings.refresh.global)
             }
+            RowSeparator()
+            SettingsRow("没有会话时休眠", detail: "暂停自动刷新，菜单栏图标显示 zzz，有新会话时恢复") {
+                PillPicker(
+                    title: "没有会话时休眠", options: DormancyDelay.allCases.map { ($0, $0.title) },
+                    selection: $model.settings.dormancyDelay)
+            }
         }
         SettingsCard("灵动岛") {
             SettingsRow("收起时的内容", detail: "放在两侧时，右边可能挡住菜单栏图标") {

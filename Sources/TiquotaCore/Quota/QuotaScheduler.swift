@@ -14,6 +14,8 @@ public actor QuotaScheduler {
     private var inFlight: [ProviderID: Task<QuotaState, Never>] = [:]
     private var subscribers: [UUID: AsyncStream<QuotaState>.Continuation] = [:]
     private var isRunning = false
+    /// 长时间没有会话，不再按间隔查询
+    private var isDormant = false
     private var disabled: Set<ProviderID> = []
     /// 配置已经变化，进行中的查询结果作废
     private var outdated: Set<ProviderID> = []
@@ -77,6 +79,28 @@ public actor QuotaScheduler {
         for id in order { schedule(id) }
     }
 
+    /// 休眠时只在窗口重置后查询，手动刷新仍然可用。醒来后立即补查已经到期的工具。
+    public func setDormant(_ dormant: Bool) {
+        guard isDormant != dormant else { return }
+        isDormant = dormant
+        for (index, id) in order.enumerated() where inFlight[id] == nil {
+            schedule(id, extraDelay: Double(index) * stagger)
+        }
+    }
+
+    /// 休眠时用户查看额度，补查按正常间隔已经到期的工具，之后继续休眠。
+    /// 唤醒后还在等网络时也查询，失败的会在联网后重试。
+    public func refreshOverdue() {
+        guard isDormant else { return }
+        let current = now()
+        for id in order where !disabled.contains(id) && inFlight[id] == nil {
+            guard let state = states[id],
+                  let next = RefreshPlanner.nextRefresh(for: state, interval: policy.interval(for: id), now: current),
+                  next <= current else { continue }
+            Task { await self.query(id, resetBackoff: false) }
+        }
+    }
+
     public func setPolicy(_ newPolicy: RefreshPolicy) {
         policy = newPolicy
         for id in order where inFlight[id] == nil { schedule(id) }
@@ -98,7 +122,7 @@ public actor QuotaScheduler {
         guard var state = states[id] else { return }
         let current = now()
         let next = isRunning && !disabled.contains(id)
-            ? RefreshPlanner.nextRefresh(for: state, interval: policy.interval(for: id), now: current)
+            ? RefreshPlanner.nextRefresh(for: state, interval: policy.interval(for: id), isDormant: isDormant, now: current)
             : nil
         if state.nextRefreshAt != next {
             state.nextRefreshAt = next

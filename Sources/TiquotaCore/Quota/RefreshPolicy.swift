@@ -57,9 +57,20 @@ enum RefreshPlanner {
     static let resetGrace: TimeInterval = 15
 
     /// 计算下次自动刷新的时间。返回 nil 表示不自动刷新。
-    static func nextRefresh(for state: QuotaState, interval: RefreshInterval, now: Date) -> Date? {
+    /// - Parameter isDormant: 休眠时不按间隔查询，只在窗口重置后查到新额度为止，否则等额度恢复的人收不到通知
+    static func nextRefresh(
+        for state: QuotaState, interval: RefreshInterval, isDormant: Bool = false, now: Date
+    ) -> Date? {
         guard let base = interval.seconds else { return nil }
         guard let lastAttempt = state.lastAttemptAt else { return now }
+
+        if isDormant {
+            guard let reset = state.snapshot?.windows.compactMap(\.resetsAt).min().map({ $0 + resetGrace }) else { return nil }
+            if reset > lastAttempt { return max(reset, now) }
+            // 重置后查过，但手上仍是旧数据：查询失败，或者 CLI 返回了缓存。重置得越久，重试的间隔越长
+            let delay = min(max(lastAttempt.timeIntervalSince(reset), base), max(base, maximumBackoff))
+            return max(lastAttempt + delay, now)
+        }
 
         // 第一次失败按正常间隔重试，之后每次翻倍
         let exponent = min(max(state.consecutiveFailures - 1, 0), 10)

@@ -55,13 +55,15 @@ final class StatusItemController {
         guard content != shown?.content || isIconOnly != shown?.isIconOnly else { return }
         shown = (content, isIconOnly)
         guard let button = item.button else { return }
-        button.image = Self.icon(content.bars)
+        button.image = Self.icon(content.bars, isDormant: content.isDormant)
         button.attributedTitle = isIconOnly ? NSAttributedString() : Self.title(content)
         button.imagePosition = isIconOnly ? .imageOnly : .imageLeading
-        // 只有图标时也能看出数据是否可靠
-        button.appearsDisabled = isIconOnly && content.isStale
+        // 只有图标时也能看出数据是否可靠。休眠时 zzz 已经说明不是最新的，再变淡就看不清了
+        button.appearsDisabled = isIconOnly && content.isStale && !content.isDormant
+        button.toolTip = content.isDormant ? "长时间没有会话，已暂停自动刷新额度" : nil
         button.setAccessibilityLabel([
             "Tiquota", content.percent.map { "额度剩余 \($0)" + (content.isStale ? "，数据已过时" : "") }, content.rate,
+            content.isDormant ? "休眠中" : nil,
         ]
             .compactMap { $0 }.joined(separator: "，"))
     }
@@ -107,12 +109,28 @@ final class StatusItemController {
         return title
     }
 
-    /// 两条横向进度，对应最紧张那一家 5 小时和每周的剩余额度。
-    static func icon(_ bars: [Double]) -> NSImage {
-        let size = NSSize(width: 16, height: 12)
+    /// 两条横向进度，对应最紧张那一家 5 小时和每周的剩余额度。休眠时右上角加上小小的 zzz，不遮住进度。
+    static func icon(_ bars: [Double], isDormant: Bool = false) -> NSImage {
+        let size = isDormant ? NSSize(width: 19, height: 19) : NSSize(width: 16, height: 12)
+        // 加高后进度仍在原来的位置
+        let top = (size.height - 12) / 2
         let image = NSImage(size: size, flipped: true) { _ in
+            if isDormant {
+                NSColor.black.setStroke()
+                for (x, y, side) in [(9.6, 1.6, 1.9), (12.6, 1.1, 2.2), (16.0, 0.5, 2.5)] {
+                    let letter = NSBezierPath()
+                    letter.move(to: NSPoint(x: x, y: y))
+                    letter.line(to: NSPoint(x: x + side, y: y))
+                    letter.line(to: NSPoint(x: x, y: y + side))
+                    letter.line(to: NSPoint(x: x + side, y: y + side))
+                    letter.lineWidth = 0.8
+                    letter.lineCapStyle = .round
+                    letter.lineJoinStyle = .round
+                    letter.stroke()
+                }
+            }
             for (index, value) in bars.prefix(2).enumerated() {
-                let track = NSRect(x: 0.5, y: index == 0 ? 1 : 7.5, width: 15, height: 3.5)
+                let track = NSRect(x: 0.5, y: top + (index == 0 ? 1 : 7.5), width: 15, height: 3.5)
                 NSColor.black.withAlphaComponent(0.3).setFill()
                 NSBezierPath(roundedRect: track, xRadius: 1.75, yRadius: 1.75).fill()
                 guard value > 0 else { continue }

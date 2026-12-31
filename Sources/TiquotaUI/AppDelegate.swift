@@ -39,6 +39,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         Task {
             #if DEBUG
             if let path = ProcessInfo.processInfo.environment["TIQUOTA_BACKDROP"] { showBackdrop(path) }
+            model.dormancyOverride = ProcessInfo.processInfo.environment["TIQUOTA_DORMANCY_SECONDS"].flatMap(Int.init).map { .seconds($0) }
             #endif
             await model.start()
             #if DEBUG

@@ -179,6 +179,35 @@ private func notices(_ content: PanelContent) -> [PanelContent.Notice] {
         #expect(result.map(\.staleNote) == ["1 分钟前", nil])
     }
 
+    @Test func 休眠时的文字() {
+        var input = sampleInput()
+        input.isDormant = true
+        #expect(input.panel().updateNote == "1 分钟前更新 · 休眠中")
+        input.states[.claude]?.isRefreshing = true
+        #expect(input.panel().updateNote == "正在更新")
+        input.states = [:]
+        #expect(input.panel().updateNote == "休眠中")
+    }
+
+    /// 菜单栏图标，分别放在浅色和深色背景上。设置 `TIQUOTA_SNAPSHOT_DIR` 时保存放大后的图片。
+    @MainActor @Test func 菜单栏图标() throws {
+        let icons = [StatusItemController.icon([0.22, 0.69]), StatusItemController.icon([0.22, 0.69], isDormant: true)]
+        #expect(icons.allSatisfy(\.isTemplate) && icons[1].size.width > icons[0].size.width && icons[1].size.height <= 22)
+        guard let output = ProcessInfo.processInfo.environment["TIQUOTA_SNAPSHOT_DIR"] else { return }
+        let view = VStack(spacing: 0) {
+            ForEach([ColorScheme.light, .dark], id: \.self) { scheme in
+                HStack(spacing: 14) { ForEach(0..<2, id: \.self) { Image(nsImage: icons[$0]).renderingMode(.template) } }
+                    .foregroundStyle(scheme == .dark ? .white : .black)
+                    .frame(width: 90, height: 24).background(scheme == .dark ? Color(white: 0.15) : Color(white: 0.92))
+            }
+        }
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 8
+        let image = try #require(renderer.cgImage)
+        try NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?
+            .write(to: URL(filePath: output).appending(path: "menubar-icon.png"))
+    }
+
     @Test func 日志读取不完整时提示() {
         var input = sampleInput()
         #expect(input.panel().costWarning == nil)

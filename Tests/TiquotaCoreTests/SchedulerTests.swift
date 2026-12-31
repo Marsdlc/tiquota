@@ -51,6 +51,29 @@ private func snapshot(resetsAt: Date? = nil) -> QuotaSnapshot {
         #expect(delay(state(), .fiveMinutes, now: start + 4000) == 4000)
     }
 
+    @Test func 休眠时只在窗口重置后查询() {
+        func delay(_ state: QuotaState, _ interval: RefreshInterval = .fiveMinutes, now: Date = start) -> TimeInterval? {
+            RefreshPlanner.nextRefresh(for: state, interval: interval, isDormant: true, now: now)?.timeIntervalSince(start)
+        }
+        #expect(delay(state()) == nil)
+        #expect(delay(state(resetsAt: start + 3000)) == 3015)
+        #expect(delay(state(resetsAt: start + 3000), now: start + 4000) == 4000)
+        #expect(delay(state(resetsAt: start + 3000), .manual) == nil)
+        // 刚重置就查过，服务端可能还没更新，稍后再查一次
+        #expect(delay(state(resetsAt: start - 5)) == 10)
+        // 重置后查询失败，或者 CLI 返回了旧缓存，都要重试，否则收不到恢复的通知。重置得越久，间隔越长
+        for failures in [0, 1] {
+            #expect(delay(state(failures: failures, resetsAt: start - 60)) == 300)
+            #expect(delay(state(failures: failures, resetsAt: start - 1215)) == 1200)
+            #expect(delay(state(failures: failures, resetsAt: start - 86_400)) == 3600)
+        }
+        // 还没有重置时，失败了也不用急着重试
+        #expect(delay(state(failures: 1, resetsAt: start + 3000)) == 3015)
+        #expect(delay(state(failures: 1)) == nil)
+        // 启动后还没有查过的仍要查一次
+        #expect(delay(QuotaState(provider: sample)) == 0)
+    }
+
     @Test func 单独覆盖间隔() throws {
         let policy = RefreshPolicy(global: .fiveMinutes, overrides: [sample: .oneMinute])
         #expect(policy.interval(for: sample) == .oneMinute)
@@ -217,6 +240,41 @@ private func eventually(_ condition: () async -> Bool, sourceLocation: SourceLoc
         await eventually { clock.pendingDelays == [0] }
         clock.advance(0)
         await eventually { await source.calls == 2 }
+    }
+
+    @Test func 休眠时停止定时查询且醒来后补查() async {
+        let clock = FakeClock()
+        let source = FakeSource([.success(snapshot())])
+        let scheduler = make([source], clock: clock)
+        await scheduler.start()
+        await eventually { clock.pendingDelays == [0] }
+        clock.advance(0)
+        await eventually { clock.pendingDelays == [300] }
+        await scheduler.setDormant(true)
+        await eventually { clock.pendingDelays.isEmpty }
+        // 还没到期时查看额度不查询
+        await scheduler.refreshOverdue()
+        clock.advance(4000)
+        #expect(await source.calls == 1)
+        // 到期后查看时补查一次，之后继续休眠
+        await scheduler.refreshOverdue()
+        await eventually { await source.calls == 2 }
+        await eventually { await scheduler.allStates[0].isRefreshing == false }
+        #expect(clock.pendingDelays.isEmpty)
+        // 系统唤醒后还在等网络时，打开面板也要补查
+        await scheduler.stop()
+        clock.advance(4000)
+        await scheduler.refreshOverdue()
+        await eventually { await source.calls == 3 }
+        await eventually { await scheduler.allStates[0].isRefreshing == false }
+        // 系统唤醒时仍在休眠，不补查
+        clock.advance(4000)
+        await scheduler.start()
+        #expect(await scheduler.allStates[0].nextRefreshAt == nil)
+        await scheduler.setDormant(false)
+        await eventually { clock.pendingDelays == [0] }
+        clock.advance(0)
+        await eventually { await source.calls == 4 && clock.pendingDelays == [300] }
     }
 
     @Test func 停用的工具不能单独刷新且手动模式重新启用会查询() async {

@@ -39,7 +39,7 @@ final class PanelController {
         anchor = NSPoint(x: frame.midX, y: frame.minY - Self.gap)
         visibleFrame = screen.visibleFrame
         if let page { board.page = page } else { board.reset(hasSessions: model.hasSessions) }
-        model.preloadReport()
+        model.boardOpened()
         board.isPinned = false
 
         let panel = KeyPanel(
