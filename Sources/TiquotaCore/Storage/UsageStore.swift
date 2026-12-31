@@ -118,17 +118,36 @@ public struct UsageDetail: Sendable, Equatable {
     }
 }
 
+/// 数据库的大小和内容，用于数据管理。
+public struct StorageInfo: Sendable, Equatable {
+    /// 包括还没有合并的 `-wal`
+    public let bytes: Int64
+    public let requests: Int
+    /// 最早的一次请求
+    public let earliest: Date?
+    public let logFiles: Int
+
+    public init(bytes: Int64, requests: Int, earliest: Date?, logFiles: Int) {
+        self.bytes = bytes
+        self.requests = requests
+        self.earliest = earliest
+        self.logFiles = logFiles
+    }
+}
+
 /// 用量数据库。
 ///
 /// 只保存 token 数、时间、模型、会话 ID 和项目路径，不保存提示词、回复、工具参数和账号信息。
 public actor UsageStore {
-    static let schemaVersion = 3
+    static let schemaVersion = 4
     /// 额度历史保留的时间
     static let quotaHistoryDuration: TimeInterval = 90 * 86_400
 
     private let database: SQLiteDatabase
+    private let url: URL
 
     public init(url: URL) throws {
+        self.url = url
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
@@ -209,6 +228,10 @@ public actor UsageStore {
                         PRIMARY KEY (provider, window, captured_at)
                     ) WITHOUT ROWID;
                     """)
+            }
+            if version < 4 {
+                // 有会话在工作时，每秒都会查询它们的累计 token
+                try database.execute("CREATE INDEX usage_event_session ON usage_event (session_id)")
             }
             try database.execute("PRAGMA user_version = \(schemaVersion)")
         }
@@ -392,6 +415,13 @@ public actor UsageStore {
         }
     }
 
+    /// 让全部日志在下次扫描时从头解析，并替换之前的结果。
+    /// 源日志已删除的统计，以及没有变化的历史成本都会保留。
+    public func invalidateFiles() throws {
+        // 与任何解析器的版本都不同
+        try database.run("UPDATE log_file SET parser_version = -1")
+    }
+
     /// 为未定价的事件补算成本，返回补上的数量。已有成本的不变。
     public func priceMissing(
         using price: @Sendable (ProviderID, String, TokenCounts, [String]) -> (usd: Double, revision: String)?
@@ -417,6 +447,21 @@ public actor UsageStore {
     }
 
     // MARK: - 查询
+
+    public func storageInfo() throws -> StorageInfo {
+        let files = ["", "-wal", "-shm"].map { url.path + $0 }
+        let bytes = files.reduce(Int64(0)) { total, path in
+            total + ((try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0)
+        }
+        return try database.query("""
+            SELECT count(*), min(ended_at), (SELECT count(*) FROM log_file) FROM usage_event
+            """) { row in
+            StorageInfo(
+                bytes: bytes, requests: Int(row.int(0)),
+                earliest: row.isNull(1) ? nil : Date(timeIntervalSince1970: row.double(1)),
+                logFiles: Int(row.int(2)))
+        }[0]
+    }
 
     /// 按维度汇总。时间范围为 `[from, to)`。
     public func summarize(

@@ -9,6 +9,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var panel: PanelController?
     private var island: IslandController?
     private var settingsWindow: NSWindow?
+    private let notifier = SystemNotifier()
+    private var isNotifying = false
     private lazy var details = DetailWindowController(model: model)
 
     public override init() { super.init() }
@@ -27,6 +29,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         statusItem = StatusItemController(model: model, onClick: { [weak self] in self?.statusItemClicked() })
         island = IslandController(model: model, onSettings: { [weak self] in self?.showSettings() }, onDetails: showDetails)
         island?.onVisibilityChange = { [weak self] in self?.updateStatusItem() }
+        notifier.onOpen = { [weak self] in self?.showUsage(of: $0) }
+        notifier.start()
+        model.onAlertsChanged = { [weak self] in self?.alertsChanged() }
+        model.onTestAlert = { [weak self] in self?.showTestAlert() }
         island?.statusItemWindow = { [weak self] in self?.statusItem?.button?.window }
         updateStatusItem()
         panel?.onClose = { [weak self] in self?.statusItem?.button?.highlight(false) }
@@ -44,6 +50,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 details.show(.details)
                 details.select(ProcessInfo.processInfo.environment["TIQUOTA_OPEN_PANEL"] == "details-model" ? .model : .session)
             case "prices": details.show(.prices)
+            case "alert": showTestAlert()
+            case "settings-alerts", "settings-data":
+                showSettings(ProcessInfo.processInfo.environment["TIQUOTA_OPEN_PANEL"] == "settings-data" ? .data : .alerts)
             case "panel": if let button = statusItem?.button { panel?.open(below: button) }
             case let page?:
                 island?.state.board.isPinned = true
@@ -91,6 +100,38 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     private func updateStatusItem() {
         statusItem?.isIconOnly = island?.isVisible == true
+        model.hasIsland = island?.isVisible == true
+    }
+
+    private func alertsChanged() {
+        island?.alertsChanged()
+        guard model.settings.alertsInSystem, !isNotifying else { return }
+        isNotifying = true
+        Task {
+            defer { isNotifying = false }
+            // 先查权限再取提醒：等待期间额度或设置可能变化，取出后必须立即发送
+            guard await notifier.permission() == .allowed else { return }
+            // 系统没有接受时不算提醒过，下次额度更新或获得权限后再发
+            while let alert = model.nextAlert(.system) {
+                let sent = await notifier.send(alert)
+                model.finishAlert(.system, shown: sent)
+                if !sent { break }
+            }
+        }
+    }
+
+    private func showTestAlert() {
+        guard let alert = model.sampleAlert else { return }
+        if model.settings.alertsInIsland { island?.showTest(alert) }
+        if model.settings.alertsInSystem { Task { _ = await notifier.send(alert) } }
+    }
+
+    /// 点击系统通知后，显示对应工具的用量。
+    private func showUsage(of provider: ProviderID) {
+        if let island, island.isVisible { return island.expand(page: .usage(provider)) }
+        guard let button = statusItem?.button, let panel else { return }
+        panel.close()
+        panel.open(below: button, page: .usage(provider))
     }
 
     private func statusItemClicked() {
@@ -124,9 +165,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     @objc private func openSettings() { showSettings() }
     @objc private func openDetails() { details.show(.details) }
 
-    private func showSettings() {
+    private func showSettings(_ tab: SettingsTab = .general) {
         if settingsWindow == nil {
-            let window = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(model: model)))
+            let window = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(model: model, notifier: notifier, tab: tab)))
             window.title = "Tiquota 设置"
             window.styleMask = [.titled, .closable]
             window.isReleasedWhenClosed = false

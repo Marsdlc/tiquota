@@ -33,12 +33,12 @@ final class PanelController {
         }
     }
 
-    func open(below button: NSStatusBarButton) {
+    func open(below button: NSStatusBarButton, page: BoardPage? = nil) {
         guard panel == nil, let window = button.window, let screen = window.screen ?? NSScreen.main else { return }
         let frame = window.convertToScreen(button.convert(button.bounds, to: nil))
         anchor = NSPoint(x: frame.midX, y: frame.minY - Self.gap)
         visibleFrame = screen.visibleFrame
-        board.reset(hasSessions: model.hasSessions)
+        if let page { board.page = page } else { board.reset(hasSessions: model.hasSessions) }
         model.preloadReport()
         board.isPinned = false
 

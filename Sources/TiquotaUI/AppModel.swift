@@ -24,6 +24,13 @@ final class AppModel {
     /// 无法读取的日志文件数，大于 0 时统计不完整
     private(set) var unreadableFiles = 0
 
+    /// 数据库的大小和内容，打开设置的“数据”页时才读取
+    private(set) var storage: StorageInfo?
+    private(set) var isRescanning = false
+    private(set) var rescanResult: String?
+    /// 当前是否有灵动岛可以显示提醒
+    var hasIsland = false
+
     var settings: AppSettings {
         didSet {
             guard settings != oldValue else { return }
@@ -49,10 +56,21 @@ final class AppModel {
     @ObservationIgnored private var needsTitles = false
     @ObservationIgnored private let monitor = LiveMonitor()
     @ObservationIgnored private var reconnectedAt: Date?
+    /// 两种提醒方式分别记录，其中一种暂时无法显示时，不影响另一种
+    @ObservationIgnored private var alerts: [AlertChannel: QuotaAlertTracker]
+    /// 用来判断提醒的额度，以及已知最新的采集时间
+    @ObservationIgnored private var alertSnapshots: [ProviderID: (snapshot: QuotaSnapshot, capturedAt: Date?)] = [:]
+    /// 正在显示的提醒对应的记录，显示完才保存
+    @ObservationIgnored private var pendingAlerts: [AlertChannel: QuotaAlertTracker] = [:]
+    /// 额度、提醒设置或通知权限变化后调用
+    @ObservationIgnored var onAlertsChanged: () -> Void = {}
+    @ObservationIgnored var onTestAlert: () -> Void = {}
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         settings = AppSettings.load(from: defaults)
+        alerts = defaults.data(forKey: Self.alertsKey)
+            .flatMap { try? JSONDecoder().decode([AlertChannel: QuotaAlertTracker].self, from: $0) } ?? [:]
     }
 
     func start() async {
@@ -110,12 +128,17 @@ final class AppModel {
         Task { await scheduler.refresh(id) }
     }
 
-    private func quotaChanged(_ state: QuotaState) {
+    func quotaChanged(_ state: QuotaState) {
         let previous = states.updateValue(state, forKey: state.provider)
         retryIfReconnected(state)
-        if let snapshot = state.snapshot, snapshot != previous?.snapshot, let store {
-            Task { try? await store.saveQuota(snapshot) }
+        guard let snapshot = state.snapshot, snapshot != previous?.snapshot else { return }
+        // CLI 可能返回更早的缓存，不能盖过新的数据，否则之后会按旧额度提醒
+        let latest = alertSnapshots[state.provider]
+        if let captured = snapshot.capturedAt, let last = latest?.capturedAt, captured < last {} else {
+            alertSnapshots[state.provider] = (snapshot, snapshot.capturedAt ?? latest?.capturedAt)
         }
+        onAlertsChanged()
+        if let store { Task { try? await store.saveQuota(snapshot) } }
     }
 
     /// 断网期间开始的查询失败后，联网时立即重试，不等退避时间。
@@ -126,7 +149,102 @@ final class AppModel {
         refresh(state.provider)
     }
 
+    // MARK: - 额度提醒
+
+    enum AlertChannel: String, Codable, CaseIterable { case island, system }
+
+    private static let alertsKey = "quotaAlerts"
+
+    /// 取出下一条需要提醒的内容，没有时返回 nil。
+    ///
+    /// 能显示的时候才调用：内容由最新的额度算出，锁屏期间积压的旧情况不会再出现。
+    /// 显示后必须调用 `finishAlert`，在那之前不算提醒过，下次还会返回。
+    func nextAlert(_ channel: AlertChannel, now: Date = Date()) -> AlertContent? {
+        guard isAlertEnabled(channel) else { return nil }
+        let saved = alerts[channel] ?? QuotaAlertTracker()
+        var tracker = saved
+        for provider in providers where !settings.disabledProviders.contains(provider.id) {
+            guard let snapshot = alertSnapshots[provider.id]?.snapshot else { continue }
+            for window in snapshot.windows {
+                guard let alert = tracker.update(
+                    provider: provider.id, window: window, capturedAt: snapshot.capturedAt,
+                    thresholds: settings.alertThresholds, now: now),
+                    alert.kind != .recovered || settings.alertsOnRecovery else { continue }
+                pendingAlerts[channel] = tracker
+                return AlertContent(alert, name: provider.displayName, now: now)
+            }
+        }
+        if tracker != saved { saveAlerts(tracker, for: channel) }
+        return nil
+    }
+
+    /// - Parameter shown: 用户是否有机会看到。没看到的之后会再次提醒
+    func finishAlert(_ channel: AlertChannel, shown: Bool) {
+        if let tracker = pendingAlerts.removeValue(forKey: channel), shown { saveAlerts(tracker, for: channel) }
+    }
+
+    /// 设置变化后，正在显示的提醒是否仍然适用。
+    func allowsAlert(of provider: ProviderID, _ channel: AlertChannel) -> Bool {
+        isAlertEnabled(channel) && !settings.disabledProviders.contains(provider)
+    }
+
+    private func isAlertEnabled(_ channel: AlertChannel) -> Bool {
+        settings.alertsEnabled && (channel == .island ? settings.alertsInIsland : settings.alertsInSystem)
+    }
+
+    private func saveAlerts(_ tracker: QuotaAlertTracker, for channel: AlertChannel) {
+        alerts[channel] = tracker
+        saveAlerts()
+    }
+
+    private func saveAlerts() {
+        if let data = try? JSONEncoder().encode(alerts) { defaults.set(data, forKey: Self.alertsKey) }
+    }
+
+    /// 一条示例，让用户看到提醒的样子。
+    var sampleAlert: AlertContent? {
+        providers.first { !settings.disabledProviders.contains($0.id) }.map {
+            AlertContent(
+                id: "test", provider: $0.id, title: "\($0.displayName) 5 小时额度剩余 10%", detail: "这是一条测试提醒", remaining: 10)
+        }
+    }
+
+    // MARK: - 数据管理
+
+    var canRescan: Bool { ingestor != nil && !isRescanning }
+
+    func loadStorage() async {
+        guard let store, let info = try? await store.storageInfo() else { return }
+        if storage != info { storage = info }
+    }
+
+    func rescan() async {
+        guard let ingestor, !isRescanning else { return }
+        isRescanning = true
+        rescanResult = nil
+        do {
+            let report = try await ingestor.rescan()
+            unreadableFiles = await ingestor.unreadableFiles.count
+            problem = nil
+            rescanResult = "已重新读取 \(report.parsedFiles.formatted()) 个日志文件"
+                + (report.failedFiles.isEmpty ? "" : "，\(report.failedFiles.count) 个无法读取")
+        } catch {
+            rescanResult = "没有完成：\(error)"
+        }
+        isRescanning = false
+        await updateCost()
+        await updateSessionTokens()
+        await loadStorage()
+    }
+
     private func applySettings(previous: AppSettings) async {
+        if !settings.alertsEnabled, previous.alertsEnabled {
+            // 重新打开时按当时的额度重新判断
+            alerts = [:]
+            pendingAlerts = [:]
+            saveAlerts()
+        }
+        onAlertsChanged()
         await scheduler?.setPolicy(settings.refresh)
         await scheduler?.setDisabled(settings.disabledProviders)
         if settings.disabledProviders != previous.disabledProviders {

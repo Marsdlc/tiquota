@@ -234,10 +234,14 @@ public struct AntigravityLogSource: SessionLogSource {
     }
 
     /// 去掉只影响路由和推理强度的后缀，得到官方模型名，否则查不到价格。
+    ///
+    /// 会话每次变化都要重新处理全部响应，所以不用正则表达式。
     static func modelName(_ raw: String) -> String {
-        // 与 gemini-4-neon 的模型编号相同（实测）；helium 的官方名称里没有 4，参考 CodexBar
-        let aliases = ["gemini-4-neon-c": "gemini-4-neon", "gemini-4-helium": "gemini-helium"]
-        let name = raw.replacing(/-(minimal|low|medium|high|xhigh|max|thinking|tiered)$/, with: "")
+        let name = suffixes.first { raw.hasSuffix($0) }.map { String(raw.dropLast($0.count)) } ?? raw
         return aliases[name] ?? name
     }
+
+    private static let suffixes = ["-minimal", "-low", "-medium", "-high", "-xhigh", "-max", "-thinking", "-tiered"]
+    /// 与 gemini-4-neon 的模型编号相同（实测）；helium 的官方名称里没有 4，参考 CodexBar
+    private static let aliases = ["gemini-4-neon-c": "gemini-4-neon", "gemini-4-helium": "gemini-helium"]
 }

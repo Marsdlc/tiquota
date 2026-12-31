@@ -7,6 +7,8 @@ import TiquotaCore
 final class IslandState {
     let board = BoardState()
     var isExpanded = false
+    /// 正在显示的额度提醒
+    fileprivate(set) var alert: AlertContent?
     fileprivate(set) var geometry: NotchGeometry?
     /// 展开后内容的高度
     fileprivate(set) var boardHeight: CGFloat = 0
@@ -19,6 +21,7 @@ final class IslandController {
     static let animationDuration = 0.36
     private static let hoverDelay = 0.16
     private static let leaveDelay = 0.35
+    private static let alertDuration = 6.0
 
     let state = IslandState()
     private let model: AppModel
@@ -29,6 +32,12 @@ final class IslandController {
     private var settleTask: Task<Void, Never>?
     private var pointerTask: Task<Void, Never>?
     private var clickMonitors: [Any] = []
+    /// 设置里点“试一下”时显示的示例
+    private var testAlert: AlertContent?
+    private var alertTask: Task<Void, Never>?
+    /// 锁屏和息屏分别记录，两者都结束后才算能看到屏幕
+    private var isLocked = false
+    private var isScreenAsleep = false
     /// 菜单栏图标所在的窗口。点击图标由图标自己处理
     var statusItemWindow: () -> NSWindow? = { nil }
     /// 灵动岛出现或消失时调用，例如接上外接屏后合盖
@@ -47,12 +56,94 @@ final class IslandController {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.updateScreen() }
         }
+        observe(NSWorkspace.shared.notificationCenter, NSWorkspace.screensDidSleepNotification) { $0.isScreenAsleep = true }
+        observe(NSWorkspace.shared.notificationCenter, NSWorkspace.screensDidWakeNotification) { $0.isScreenAsleep = false }
+        let distributed = DistributedNotificationCenter.default()
+        observe(distributed, Notification.Name("com.apple.screenIsLocked")) { $0.isLocked = true }
+        observe(distributed, Notification.Name("com.apple.screenIsUnlocked")) { $0.isLocked = false }
         updateScreen()
     }
+
+    private func observe(
+        _ center: NotificationCenter, _ name: Notification.Name, _ update: @escaping @MainActor (IslandController) -> Void
+    ) {
+        center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                update(self)
+                if self.isAway { self.dismissAlert(shown: false) } else { self.showNextAlert() }
+            }
+        }
+    }
+
+    // MARK: - 额度提醒
+
+    private var isAway: Bool { isLocked || isScreenAsleep }
+
+    /// 额度或设置变化后调用。
+    func alertsChanged() {
+        if let alert = state.alert, !model.allowsAlert(of: alert.provider, .island) { dismissAlert(shown: false) }
+        // 面板展开时点的“试一下”还没有显示
+        if let alert = testAlert, !model.allowsAlert(of: alert.provider, .island) { testAlert = nil }
+        showNextAlert()
+    }
+
+    /// 立即显示一条示例，替换正在显示的提醒。
+    func showTest(_ alert: AlertContent) {
+        dismissAlert(shown: false)
+        testAlert = alert
+        showNextAlert()
+    }
+
+    /// 锁屏、息屏、没有刘海或面板已展开时先不显示，条件满足后会再次调用。
+    private func showNextAlert() {
+        guard isVisible, !isAway, !state.isExpanded, state.alert == nil,
+              let alert = testAlert ?? model.nextAlert(.island) else { return }
+        pointerTask?.cancel()
+        state.alert = alert
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [
+            .announcement: "\(alert.title)，\(alert.detail)", .priority: NSAccessibilityPriorityLevel.high.rawValue,
+        ])
+        alertTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.alertDuration))
+            // 鼠标停在上面时不收起
+            while !Task.isCancelled, self?.isPointerInside == true { try? await Task.sleep(for: .milliseconds(300)) }
+            guard !Task.isCancelled, let self else { return }
+            dismissAlert(shown: true)
+            scheduleNextAlert()
+        }
+    }
+
+    /// 等收起的动画结束，再显示下一条。
+    private func scheduleNextAlert() {
+        alertTask?.cancel()
+        alertTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.animationDuration + 0.3))
+            guard !Task.isCancelled else { return }
+            self?.showNextAlert()
+        }
+    }
+
+    /// - Parameter shown: 没有看完就锁屏或屏幕变化时为 false，之后会再次提醒
+    private func dismissAlert(shown: Bool) {
+        alertTask?.cancel()
+        guard let alert = state.alert else { return }
+        state.alert = nil
+        if alert == testAlert { testAlert = nil } else { model.finishAlert(.island, shown: shown) }
+    }
+
+    /// 点击提醒，查看对应工具的用量。
+    private func openAlert() {
+        guard let alert = state.alert else { return }
+        expand(page: .usage(alert.provider))
+    }
+
+    // MARK: - 屏幕
 
     private func updateScreen() {
         let geometry = NSScreen.screens.lazy.compactMap { NotchGeometry($0) }.first
         guard geometry != state.geometry else { return }
+        dismissAlert(shown: false)
         close()
         state.geometry = geometry
         if geometry == nil {
@@ -69,6 +160,7 @@ final class IslandController {
             panel?.orderFrontRegardless()
         }
         onVisibilityChange()
+        showNextAlert()
     }
 
     private func makePanel() -> IslandPanel {
@@ -88,7 +180,7 @@ final class IslandController {
         panel.appearance = NSAppearance(named: .darkAqua)
         let hosting = FirstMouseHostingView(rootView: IslandRoot(
             model: model, state: state,
-            onExpand: { [weak self] in self?.expand() }, onClose: { [weak self] in self?.close() },
+            onExpand: { [weak self] in self?.state.alert == nil ? self?.expand() : self?.openAlert() }, onClose: { [weak self] in self?.close() },
             onSettings: { [weak self] in
                 self?.close()
                 self?.onSettings()
@@ -112,12 +204,18 @@ final class IslandController {
 
     func toggle() { state.isExpanded ? close() : expand() }
 
-    func expand() {
-        guard let geometry = state.geometry, !state.isExpanded else { return }
+    /// - Parameter page: 指定要显示的页面，不指定时按有没有会话决定
+    func expand(page: BoardPage? = nil) {
+        guard let geometry = state.geometry else { return }
+        guard !state.isExpanded else {
+            if let page { state.board.page = page }
+            return
+        }
         pointerTask?.cancel()
+        dismissAlert(shown: true)
         model.preloadReport()
         hasPointerEntered = isPointerInside
-        if !state.board.isPinned { state.board.reset(hasSessions: model.hasSessions) }
+        if let page { state.board.page = page } else if !state.board.isPinned { state.board.reset(hasSessions: model.hasSessions) }
         // 先量好高度再展开，动画才能一次到位
         let view = NSHostingView(rootView: LiveBoardView(model: model, state: state.board))
         state.boardHeight = min(view.fittingSize.height, geometry.maximumHeight)
@@ -161,6 +259,8 @@ final class IslandController {
         clickMonitors = []
         guard state.isExpanded else { return }
         state.isExpanded = false
+        // 展开期间的提醒，等收起的动画结束后再显示
+        scheduleNextAlert()
     }
 
     private func boardHeightChanged(_ height: CGFloat) {
@@ -200,8 +300,9 @@ final class IslandController {
         pointerTask?.cancel()
         if isInside { hasPointerEntered = true }
         if isInside, !state.isExpanded {
-            guard model.settings.expandsOnHover else { return }
-            schedule(after: Self.hoverDelay) { $0.isPointerInside ? $0.expand() : () }
+            // 显示提醒时点击才展开，避免鼠标经过就看不到提醒
+            guard model.settings.expandsOnHover, state.alert == nil else { return }
+            schedule(after: Self.hoverDelay) { $0.isPointerInside && $0.state.alert == nil ? $0.expand() : () }
         } else if !isInside, state.isExpanded {
             schedule(after: Self.leaveDelay) { controller in
                 guard !controller.state.board.isPinned, !controller.isPointerInside else { return }
@@ -222,6 +323,9 @@ final class IslandController {
 extension IslandState {
     func targetSize(hasWings: Bool) -> CGSize {
         guard let geometry else { return .zero }
+        if !isExpanded, alert != nil {
+            return CGSize(width: max(AlertBanner.width, geometry.notch.width), height: geometry.notch.height + AlertBanner.height)
+        }
         return isExpanded
             ? CGSize(width: NotchGeometry.expandedWidth, height: boardHeight) : geometry.collapsedSize(hasWings: hasWings)
     }
@@ -272,7 +376,7 @@ private struct IslandRoot: View {
         let input = model.displayInput(now: Date())
         let wings = input.wings()
         let isCounting = state.isExpanded
-            ? model.live.sessions.contains { $0.phase != .idle } : wings?.isCounting == true
+            ? model.live.sessions.contains { $0.phase != .idle } : wings?.isCounting == true && state.alert == nil
         // 需要计时的时候才每秒更新。只剩刘海时没有内容会随时间变化，等数据更新即可
         let interval: Double = isCounting ? 1 : state.isExpanded || wings != nil ? 15 : 3600
         TimelineView(.periodic(from: .now, by: interval)) { context in
@@ -284,7 +388,8 @@ private struct IslandRoot: View {
     private func island(_ input: DisplayInput) -> some View {
         let wings = input.wings()
         let size = state.targetSize(hasWings: wings != nil)
-        let radius = state.isExpanded ? NotchGeometry.expandedRadius : NotchGeometry.collapsedRadius
+        let radius = state.isExpanded ? NotchGeometry.expandedRadius
+            : state.alert != nil ? AlertBanner.radius : NotchGeometry.collapsedRadius
         let shape = UnevenRoundedRectangle(
             bottomLeadingRadius: radius, bottomTrailingRadius: radius, style: .continuous)
         return ZStack(alignment: .top) {
@@ -299,6 +404,9 @@ private struct IslandRoot: View {
                 .frame(width: NotchGeometry.expandedWidth, height: size.height)
                 // 收起时先淡出面板，再淡入两侧的文字，避免叠在一起
                 .transition(.asymmetric(insertion: .opacity, removal: .opacity.animation(.easeOut(duration: 0.14))))
+            } else if let alert = state.alert, let notch = state.geometry?.notch {
+                AlertBanner(content: alert).padding(.top, notch.height)
+                    .transition(.asymmetric(insertion: .opacity, removal: .opacity.animation(.easeOut(duration: 0.14))))
             } else if let wings, let notch = state.geometry?.notch {
                 WingsView(content: wings, notchWidth: notch.width)
                     .transition(.asymmetric(
@@ -307,7 +415,7 @@ private struct IslandRoot: View {
             }
         }
         .frame(width: size.width, height: size.height, alignment: .top)
-        .background(BoardBackground(shape: shape, isExpanded: state.isExpanded))
+        .background(BoardBackground(shape: shape, isExpanded: state.isExpanded || state.alert != nil))
         .clipShape(shape)
         .contentShape(shape)
         .onTapGesture { if !state.isExpanded { onExpand() } }

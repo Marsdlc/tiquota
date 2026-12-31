@@ -3,15 +3,21 @@ import ServiceManagement
 import SwiftUI
 import TiquotaCore
 
+enum SettingsTab { case general, providers, alerts, data }
+
 struct SettingsView: View {
     @Bindable var model: AppModel
+    let notifier: SystemNotifier
+    @State var tab = SettingsTab.general
 
     var body: some View {
-        TabView {
-            GeneralSettings(model: model).tabItem { Label("通用", systemImage: "gearshape") }
-            ProviderSettings(model: model).tabItem { Label("工具", systemImage: "terminal") }
+        TabView(selection: $tab) {
+            GeneralSettings(model: model).tabItem { Label("通用", systemImage: "gearshape") }.tag(SettingsTab.general)
+            ProviderSettings(model: model).tabItem { Label("工具", systemImage: "terminal") }.tag(SettingsTab.providers)
+            AlertSettings(model: model, notifier: notifier).tabItem { Label("提醒", systemImage: "bell") }.tag(SettingsTab.alerts)
+            DataSettings(model: model).tabItem { Label("数据", systemImage: "internaldrive") }.tag(SettingsTab.data)
         }
-        .frame(width: 460, height: 420)
+        .frame(width: 460, height: 500)
     }
 }
 

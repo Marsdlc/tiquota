@@ -15,6 +15,15 @@ public struct AppSettings: Codable, Equatable, Sendable {
     var showsRateInMenuBar = true
     var rateUnit = RateUnit.perSecond
     var expandsOnHover = true
+    var alertsEnabled = true
+    /// 剩余额度降到这些百分比时提醒，0 表示用完
+    var alertThresholds: Set<Int> = [25, 10]
+    var alertsOnRecovery = true
+    var alertsInIsland = true
+    var alertsInSystem = false
+
+    /// 可以选择的阈值
+    static let thresholdOptions = [50, 25, 10, 0]
 
     init() {}
 
@@ -30,6 +39,11 @@ public struct AppSettings: Codable, Equatable, Sendable {
         showsRateInMenuBar = read(.showsRateInMenuBar, showsRateInMenuBar)
         rateUnit = read(.rateUnit, rateUnit)
         expandsOnHover = read(.expandsOnHover, expandsOnHover)
+        alertsEnabled = read(.alertsEnabled, alertsEnabled)
+        alertThresholds = read(.alertThresholds, alertThresholds)
+        alertsOnRecovery = read(.alertsOnRecovery, alertsOnRecovery)
+        alertsInIsland = read(.alertsInIsland, alertsInIsland)
+        alertsInSystem = read(.alertsInSystem, alertsInSystem)
     }
 
     private static let key = "settings"

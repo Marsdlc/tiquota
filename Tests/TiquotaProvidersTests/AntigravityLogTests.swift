@@ -288,6 +288,29 @@ private func withDirectory(_ body: (URL) async throws -> Void) async throws {
             #expect(await titles.title(of: "c1", log: directory.appending(path: "c1.db-wal")) == "修复登录")
             #expect(await titles.title(of: "c2", log: directory.appending(path: "c2.db")) == nil)
             #expect(await titles.title(of: "c1", log: nil) == nil)
+
+            // 有 T3 Code 的线程时用线程的标题，改名后随之更新；没有对应的线程时仍用原来的
+            let state = home.appending(path: ".t3/userdata/statev2.sqlite").path
+            func run(_ sql: String) {
+                sqlite3_open(state, &handle)
+                #expect(sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK)
+                sqlite3_close(handle)
+            }
+            run("""
+                CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, title TEXT);
+                CREATE TABLE orchestration_v2_projection_provider_threads (
+                    thread_id TEXT, driver TEXT, updated_at TEXT, payload_json TEXT);
+                INSERT INTO orchestration_v2_projection_threads VALUES ('t1', '新线程'), ('t2', '别的线程');
+                INSERT INTO orchestration_v2_projection_provider_threads VALUES
+                    ('t1', 'antigravity', '1', '{"nativeThreadRef":{"nativeId":"c2"}}'),
+                    ('t2', 'codex', '2', '{"nativeThreadRef":{"nativeId":"c2"}}'), ('t2', 'antigravity', '3', '坏数据');
+                """)
+            #expect(await titles.title(of: "c2", log: directory.appending(path: "c2.db")) == "新线程")
+            run("UPDATE orchestration_v2_projection_threads SET title = '整理零件' WHERE thread_id = 't1'")
+            #expect(await titles.title(of: "c2", log: directory.appending(path: "c2.db")) == "整理零件")
+            #expect(await titles.title(of: "c1", log: directory.appending(path: "c1.db")) == "修复登录")
+            run("DROP TABLE orchestration_v2_projection_threads")
+            #expect(await titles.title(of: "c1", log: directory.appending(path: "c1.db")) == "修复登录")
         }
     }
 

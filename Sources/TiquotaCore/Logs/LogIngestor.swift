@@ -76,6 +76,22 @@ public actor LogIngestor {
         return report
     }
 
+    /// 从头解析全部日志，用新的结果替换原来的。源日志已删除的统计和没有变化的历史成本会保留。
+    @discardableResult
+    public func rescan() async throws -> ScanReport {
+        // 与扫描排在同一个队列里，进行中的扫描不会把旧的读取记录写回来
+        _ = try await enqueue {
+            try await self.invalidateRecords()
+            return ScanReport()
+        }
+        return try await scan()
+    }
+
+    private func invalidateRecords() async throws {
+        try await store.invalidateFiles()
+        records = nil
+    }
+
     /// 持续监听并写入，直到任务取消。会先做一次完整扫描。
     /// - Parameters:
     ///   - onLive: 解析出新内容后立即调用，不等写入数据库

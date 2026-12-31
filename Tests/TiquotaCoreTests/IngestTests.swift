@@ -254,7 +254,10 @@ private func withDirectory(_ body: (URL) async throws -> Void) async throws {
             try await commit(store, "/a", [event("1")])
             // 还原成第一版的结构
             try SQLiteDatabase(path: url.path).execute(
-                "ALTER TABLE log_file DROP COLUMN fingerprint; DROP TABLE quota_sample; PRAGMA user_version = 1")
+                """
+                ALTER TABLE log_file DROP COLUMN fingerprint; DROP TABLE quota_sample; DROP INDEX usage_event_session;
+                PRAGMA user_version = 1
+                """)
             let upgraded = try UsageStore(url: url)
             #expect(try await upgraded.fileRecords()["/a"]?.fingerprint == Data())
             #expect(try await upgraded.summarize(by: .provider)[0].usd == 1)
@@ -387,6 +390,48 @@ private struct TextSource: SessionLogSource {
             source.parserVersion = 2
             #expect(try await LogIngestor(sources: [source], store: store, catalog: catalog).scan().parsedFiles == 1)
             #expect(try await store.summarize(by: .provider).map(\.requests) == [1])
+        }
+    }
+
+    @Test func 重新扫描保留历史统计() async throws {
+        try await withDirectory { directory in
+            let logs = directory.appending(path: "logs")
+            try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+            let kept = logs.appending(path: "a.txt"), deleted = logs.appending(path: "b.txt")
+            try Data("k1 s 1\nk2 s 2\n".utf8).write(to: kept)
+            try Data("k3 s 3\n".utf8).write(to: deleted)
+            let store = try UsageStore(url: directory.appending(path: "db"))
+            let ingestor = LogIngestor(sources: [TextSource(roots: [logs])], store: store, catalog: catalog)
+            #expect(try await store.storageInfo().earliest == nil)
+            _ = try await ingestor.scan()
+            try FileManager.default.removeItem(at: deleted)
+            _ = try await ingestor.scan()
+            func total() async throws -> [Double] { try await store.summarize(by: .provider).flatMap { [Double($0.requests), $0.usd] } }
+
+            let info = try await store.storageInfo()
+            #expect(info.requests == 3 && info.logFiles == 1 && info.bytes > 0)
+            #expect(info.earliest == start - 100_000_000)
+
+            // 涨价后重新扫描，历史成本和已删除日志的统计都不变
+            try await ingestor.setCatalog(PricingCatalog(tables: [PriceTable(source: .liteLLM, fetchedAt: start, models: [
+                ModelPrice(vendor: "anthropic", model: "claude-x", standard: PriceSchedule(base: PriceRates(input: 0, output: 2_000_000))),
+            ])]))
+            #expect(try await ingestor.rescan().parsedFiles == 1)
+            #expect(try await total() == [3, 6])
+            #expect(try await ingestor.scan().parsedFiles == 0)
+        }
+    }
+
+    @Test func 扫描期间重新扫描结果仍然完整() async throws {
+        try await withDirectory { directory in
+            for index in 0..<16 { try Data("k\(index) s 1\n".utf8).write(to: directory.appending(path: "slow\(index).txt")) }
+            let store = try UsageStore(url: directory.appending(path: "db.sqlite"))
+            let ingestor = LogIngestor(sources: [TextSource(roots: [directory], delay: 0.002)], store: store, catalog: catalog)
+            async let first = ingestor.scan()
+            async let second = ingestor.rescan()
+            _ = try await (first, second)
+            #expect(try await store.summarize(by: .provider).first?.requests == 16)
+            #expect(try await store.fileRecords().count == 16)
         }
     }
 

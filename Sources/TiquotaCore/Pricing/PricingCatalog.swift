@@ -34,14 +34,16 @@ public struct PricingCatalog: Sendable {
 
     /// 精确匹配模型名，只允许去掉 `[1m]` 这类后缀和末尾的日期，不做模糊匹配。
     public func match(model: String, vendors: [String]) -> Match? {
-        let plain = model.replacing(/\[[^\]]*\]$/, with: "")
-        let undated = plain.replacing(/-(\d{8}|\d{4}-\d{2}-\d{2})$/, with: "")
-        for name in plain == undated ? [plain] : [plain, undated] {
-            for vendor in vendors {
-                if let match = index[Self.key(vendor, name)] { return match }
-            }
+        func find(_ name: String) -> Match? {
+            for vendor in vendors { if let match = index[Self.key(vendor, name)] { return match } }
+            return nil
         }
-        return nil
+        // 每条响应都要查价，大多数名称不需要处理，只在有后缀时才用正则表达式
+        let plain = model.hasSuffix("]") ? model.replacing(/\[[^\]]*\]$/, with: "") : model
+        if let match = find(plain) { return match }
+        guard plain.last?.isNumber == true else { return nil }
+        let undated = plain.replacing(/-(\d{8}|\d{4}-\d{2}-\d{2})$/, with: "")
+        return undated == plain ? nil : find(undated)
     }
 
     /// 返回 nil 表示未定价，不能当作 0。

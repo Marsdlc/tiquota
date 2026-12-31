@@ -8,9 +8,9 @@ public enum AppPaths {
             ?? URL.applicationSupportDirectory.appending(path: "Tiquota", directoryHint: .isDirectory)
     }
 
-    public static func openStore() throws -> UsageStore {
-        try UsageStore(url: dataDirectory.appending(path: "tiquota.sqlite"))
-    }
+    public static var databaseURL: URL { dataDirectory.appending(path: "tiquota.sqlite") }
+
+    public static func openStore() throws -> UsageStore { try UsageStore(url: databaseURL) }
 
     public static func pricingUpdater() -> PricingUpdater { PricingUpdater(directory: dataDirectory) }
 }

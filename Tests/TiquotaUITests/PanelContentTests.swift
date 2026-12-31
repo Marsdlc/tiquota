@@ -340,12 +340,15 @@ private func notices(_ content: PanelContent) -> [PanelContent.Notice] {
         settings.disabledProviders = [.antigravity]
         settings.executablePaths = [.claude: "/x/claude"]
         settings.rateUnit = .perMinute
+        settings.alertThresholds = [0]
+        settings.alertsInSystem = true
         settings.save(to: defaults)
         #expect(AppSettings.load(from: defaults) == settings)
         // 旧版本保存的内容缺少字段，或者某个值已不支持
         let partial = try JSONDecoder().decode(
             AppSettings.self, from: Data(#"{"showsRateInMenuBar":false,"rateUnit":"未知"}"#.utf8))
         #expect(!partial.showsRateInMenuBar && partial.rateUnit == .perSecond && partial.refresh == RefreshPolicy())
+        #expect(partial.alertsEnabled && partial.alertThresholds == [25, 10] && partial.alertsInIsland && !partial.alertsInSystem)
     }
 }
 
