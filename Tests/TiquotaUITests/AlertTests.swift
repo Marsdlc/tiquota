@@ -143,6 +143,38 @@ private func content(_ kind: QuotaAlert.Kind, used: Double, resets: TimeInterval
         }
     }
 
+    @Test func 点击开关() async throws {
+        final class Box { var isOn = false }
+        let box = Box()
+        let size = CGSize(width: 300, height: 44)
+        let hosting = FirstMouseHostingView(rootView: SettingsToggle(
+            "选项", isOn: Binding(get: { box.isOn }, set: { box.isOn = $0 })).frame(width: size.width, height: size.height))
+        hosting.frame = CGRect(origin: .zero, size: size)
+        // 窗口没有显示时收不到点击，所以放在屏幕外面并设为透明
+        let window = NSWindow(contentRect: hosting.frame.offsetBy(dx: -2000, dy: 100), styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = hosting
+        window.alphaValue = 0
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+        try await Task.sleep(for: .milliseconds(200))
+        func click(x: CGFloat) async throws {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                window.sendEvent(try #require(NSEvent.mouseEvent(
+                    with: type, location: CGPoint(x: x, y: size.height / 2), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)))
+                try await Task.sleep(for: .milliseconds(60))
+            }
+        }
+        try await click(x: 283)
+        #expect(box.isOn)
+        // 点名称没有反应，与系统开关一致
+        try await click(x: 20)
+        #expect(box.isOn)
+        try await click(x: 283)
+        #expect(!box.isOn)
+    }
+
     /// 离屏渲染提醒和设置页。设置 `TIQUOTA_SNAPSHOT_DIR` 时保存图片。
     @Test func 布局() async throws {
         try await with { defaults in
@@ -178,9 +210,20 @@ private func content(_ kind: QuotaAlert.Kind, used: Double, resets: TimeInterval
                     AlertBanner(content: alert).background(.black), CGSize(width: AlertBanner.width, height: AlertBanner.height),
                     "alert-\(index)")
             }
-            for tab in [SettingsTab.alerts, .data] {
+            model.providers = [.claude, .codex, .antigravity].map { ProviderDescriptor(id: $0, displayName: $0.rawValue.capitalized) }
+            var failed = QuotaState(provider: .codex)
+            failed.error = .unrecognizedFormat(cliVersion: "2.1.358")
+            failed.lastAttemptAt = Date()
+            model.quotaChanged(failed)
+            model.quotaChanged(state(used: 10))
+            model.settings.disabledProviders = [.antigravity]
+            for tab in SettingsTab.allCases {
+                // 窗口的高度由内容决定，每一页都要放得进小屏幕
+                let height = NSHostingView(rootView: SettingsPage(model: model, notifier: SystemNotifier(), tab: tab)).fittingSize.height
+                #expect((300...700).contains(height), "\(tab)：\(height)")
                 try await save(
-                    SettingsView(model: model, notifier: SystemNotifier(), tab: tab), CGSize(width: 460, height: 500), "settings-\(tab)")
+                    SettingsView(model: model, notifier: SystemNotifier(), state: SettingsState(tab: tab)),
+                    CGSize(width: SettingsView.width, height: height), "settings-\(tab)")
             }
             #expect(model.storage?.requests == 0)
         }

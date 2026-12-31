@@ -3,15 +3,15 @@ import SwiftUI
 import TiquotaCore
 
 @MainActor
-public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+public final class AppDelegate: NSObject, NSApplicationDelegate {
     private let model = AppModel()
     private var statusItem: StatusItemController?
     private var panel: PanelController?
     private var island: IslandController?
-    private var settingsWindow: NSWindow?
     private let notifier = SystemNotifier()
     private var isNotifying = false
     private lazy var details = DetailWindowController(model: model)
+    private lazy var settings = SettingsWindowController(model: model, notifier: notifier)
 
     public override init() { super.init() }
 
@@ -51,8 +51,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 details.select(ProcessInfo.processInfo.environment["TIQUOTA_OPEN_PANEL"] == "details-model" ? .model : .session)
             case "prices": details.show(.prices)
             case "alert": showTestAlert()
-            case "settings-alerts", "settings-data":
-                showSettings(ProcessInfo.processInfo.environment["TIQUOTA_OPEN_PANEL"] == "settings-data" ? .data : .alerts)
+            case "menu": showMenu()
+            case let page? where page.hasPrefix("settings"):
+                // 例如 settings,data,alerts，依次切换页面
+                showSettings()
+                for name in page.split(separator: ",").dropFirst() {
+                    try? await Task.sleep(for: .seconds(2))
+                    showSettings(SettingsTab.allCases.first { "\($0)" == name })
+                }
             case "panel": if let button = statusItem?.button { panel?.open(below: button) }
             case let page?:
                 island?.state.board.isPinned = true
@@ -144,44 +150,28 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
         let wasOpen = panel.isOpen
         panel.close()
-        if NSApp.currentEvent?.type == .rightMouseDown { return showMenu(from: button) }
+        if NSApp.currentEvent?.type == .rightMouseDown { return showMenu() }
         if wasOpen { return }
         panel.open(below: button)
         // 系统会在点击结束时取消高亮，稍后再设置
         DispatchQueue.main.async { button.highlight(panel.isOpen) }
     }
 
-    private func showMenu(from button: NSStatusBarButton) {
+    private func showMenu() {
         let menu = NSMenu()
         menu.addItem(withTitle: "立即更新", action: #selector(refresh), keyEquivalent: "").target = self
         menu.addItem(withTitle: "用量明细…", action: #selector(openDetails), keyEquivalent: "").target = self
         menu.addItem(withTitle: "设置…", action: #selector(openSettings), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 Tiquota", action: #selector(NSApplication.terminate), keyEquivalent: "")
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.maxY + 6), in: button)
+        statusItem?.show(menu)
     }
 
     @objc private func refresh() { model.refresh() }
     @objc private func openSettings() { showSettings() }
     @objc private func openDetails() { details.show(.details) }
 
-    private func showSettings(_ tab: SettingsTab = .general) {
-        if settingsWindow == nil {
-            let window = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(model: model, notifier: notifier, tab: tab)))
-            window.title = "Tiquota 设置"
-            window.styleMask = [.titled, .closable]
-            window.isReleasedWhenClosed = false
-            window.delegate = self
-            window.center()
-            settingsWindow = window
-        }
-        NSApp.activate()
-        settingsWindow?.makeKeyAndOrderFront(nil)
-    }
-
-    public func windowWillClose(_ notification: Notification) {
-        settingsWindow = nil
-    }
+    private func showSettings(_ tab: SettingsTab? = nil) { settings.show(tab) }
 
     /// 没有菜单栏菜单的应用也需要它，否则设置窗口里 ⌘W、⌘C、⌘V 不起作用。
     private static func mainMenu() -> NSMenu {

@@ -100,7 +100,6 @@ private struct PageSwitcher: View {
 struct DetailRoot: View {
     let model: DetailModel
     let window: () -> NSWindow?
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         Group {
@@ -111,17 +110,7 @@ struct DetailRoot: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .font(.system(size: 12.5)).monospacedDigit().foregroundStyle(.white)
-        .background {
-            ZStack {
-                if reduceTransparency {
-                    Color(hex: 0x16161E)
-                } else {
-                    FrostedGlass()
-                    Color(hex: 0x14141E).opacity(0.5)
-                }
-            }
-            .ignoresSafeArea()
-        }
+        .background { WindowBackground() }
         .environment(\.colorScheme, .dark)
     }
 }

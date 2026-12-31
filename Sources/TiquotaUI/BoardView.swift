@@ -91,7 +91,7 @@ struct BoardView: View {
 
     @ViewBuilder private var quotaSummary: some View {
         HStack(spacing: 6) {
-            QuotaRing(remaining: content.tightest?.remaining, level: content.tightest?.level ?? .normal)
+            QuotaRing(remaining: content.tightest?.remaining, level: content.tightest?.level ?? .normal, color: content.tightest?.color)
                 .frame(width: 13, height: 13)
             if let cell = content.tightest {
                 Text([DisplayText.percent(cell.remaining), cell.note].filter { !$0.isEmpty }.joined(separator: " · "))

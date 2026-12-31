@@ -83,6 +83,8 @@ private func notices(_ content: PanelContent) -> [PanelContent.Notice] {
         #expect(rows(content).map(\.prefix) == [nil, nil, "Antigravity", "Antigravity"])
         #expect(rows(content).map { $0.short?.note } == ["2 小时 46 分", "9 分", "4 小时 59 分", ""])
         #expect(rows(content).map { $0.long?.note } == ["4 天", "6 天", "3 天", ""])
+        #expect(rows(content).allSatisfy { $0.short?.isLong != true && $0.long?.isLong != false })
+        #expect(rows(content)[0].short?.color != rows(content)[0].long?.color)
         #expect(rows(content).map { $0.short?.level } == [.normal, .warning, .normal, .normal])
         #expect(rows(content).map { $0.short?.remaining } == [78, 22, 100, 100])
         // 左上角显示最紧张的一个窗口

@@ -20,6 +20,8 @@ struct PanelContent: Equatable {
         var help: String
         /// 数据已经过时，应变淡显示
         var isStale = false
+        /// 每周等较长的窗口，与 5 小时用不同颜色
+        var isLong = false
         var level: Level { percent.map(Level.init(percent:)) ?? .normal }
         var remaining: Double? { percent.map { 100 - $0 } }
     }
@@ -352,7 +354,8 @@ struct DisplayInput {
         // 附加窗口的名称已经写在标题里，这里只留“·”之前的部分
         let name = window.label.components(separatedBy: " · ")[0]
         let help = window.resetsAt.map { "\(name)额度，\($0.formatted(DisplayText.dateStyle)) 重置" } ?? "\(name)额度"
-        return PanelContent.Cell(percent: isExpired ? nil : window.usedPercent, name: name, note: countdown, help: help)
+        return PanelContent.Cell(percent: isExpired ? nil : window.usedPercent, name: name, note: countdown, help: help,
+            isLong: (window.duration ?? .infinity) >= 86_400)
     }
 
     /// 查询失败，或者数据明显比刷新间隔旧，都要标出采集时间。

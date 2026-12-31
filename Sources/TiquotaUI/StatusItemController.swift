@@ -27,6 +27,15 @@ final class StatusItemController {
 
     @objc private func clicked() { onClick() }
 
+    /// 在图标下方打开菜单，关闭后返回。位置由系统决定：自己指定时会贴到屏幕上沿，
+    /// 第一项被卷起来，鼠标移进去后整个菜单再往下跳。
+    func show(_ menu: NSMenu) {
+        item.menu = menu
+        item.button?.performClick(nil)
+        // 一直设置着的话，左键也会打开菜单
+        item.menu = nil
+    }
+
     private func update() {
         lastUpdate = .now
         let input = withObservationTracking {

@@ -138,7 +138,7 @@ struct QuotaTile: View {
     private func rings(_ row: PanelContent.Row, diameter: CGFloat) -> some View {
         ZStack {
             ForEach(Array(row.cells.enumerated()), id: \.offset) { index, cell in
-                QuotaRing(remaining: cell.remaining, level: cell.level, lineWidth: 5)
+                QuotaRing(remaining: cell.remaining, level: cell.level, lineWidth: 5, color: cell.color)
                     .padding(CGFloat(index) * 7.5)
             }
             Text(DisplayText.percent(row.tightest?.remaining))
@@ -152,7 +152,7 @@ struct QuotaTile: View {
         HStack(spacing: 9) {
             ForEach(Array(row.cells.enumerated()), id: \.offset) { index, cell in
                 HStack(spacing: 4) {
-                    Circle().strokeBorder(cell.level.color, lineWidth: index == 0 && row.cells.count > 1 ? 1.8 : 4)
+                    Circle().strokeBorder(cell.color, lineWidth: index == 0 && row.cells.count > 1 ? 1.8 : 4)
                         .frame(width: 7, height: 7)
                     Text(cell.name).foregroundStyle(.dimmed)
                 }
@@ -176,7 +176,7 @@ struct QuotaTile: View {
 struct ShareSection: View {
     let report: UsageReport
     let providers: [ProviderInfo]
-    @State private var period = UsagePeriod.month
+    @State private var period = UsagePeriod.day
 
     var body: some View {
         let shares = report.shares(period, order: providers.map(\.id))
@@ -340,7 +340,7 @@ private struct QuotaBar: View {
             GeometryReader { geometry in
                 Capsule().fill(.white.opacity(0.18))
                 if let remaining = cell.remaining, remaining > 0 {
-                    Capsule().fill(cell.level.color).frame(width: max(6, geometry.size.width * remaining / 100))
+                    Capsule().fill(cell.color).frame(width: max(6, geometry.size.width * remaining / 100))
                 }
             }
             .frame(height: 6)
@@ -594,7 +594,7 @@ struct SegmentedPills<Option: Hashable>: View {
 }
 
 /// 留白必须写在样式里才属于按钮。写在按钮外面时，只有文字能点。
-private struct SegmentButtonStyle: ButtonStyle {
+struct SegmentButtonStyle: ButtonStyle {
     let isSelected: Bool
     @State private var isHovering = false
 

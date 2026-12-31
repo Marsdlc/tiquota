@@ -15,6 +15,11 @@ extension PanelContent.Level {
     static let criticalText = Color(hex: 0xFF8A80)
 }
 
+extension PanelContent.Cell {
+    /// 额度充足时，5 小时为绿色，每周为蓝色；不足时都用黄色和红色，保留警示作用
+    var color: Color { level == .normal && isLong ? Color(hex: 0x4DB8FF) : level.color }
+}
+
 extension ShapeStyle where Self == Color {
     /// 面板始终是深色，次要文字用固定的透明度
     static var dimmed: Color { .white.opacity(0.74) }
@@ -25,13 +30,15 @@ struct QuotaRing: View {
     let remaining: Double?
     let level: PanelContent.Level
     var lineWidth: CGFloat = 2.2
+    /// 不指定时按剩余多少决定
+    var color: Color?
 
     var body: some View {
         ZStack {
             Circle().stroke(.white.opacity(0.15), lineWidth: lineWidth)
             if let remaining, remaining > 0 {
                 Circle().trim(from: 0, to: min(max(remaining, 1), 100) / 100)
-                    .stroke(level.color, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                    .stroke(color ?? level.color, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
                     .rotationEffect(.degrees(-90))
             }
         }
