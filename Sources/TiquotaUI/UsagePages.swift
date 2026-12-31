@@ -584,8 +584,8 @@ struct Statistic: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title).font(.system(size: 11.5)).foregroundStyle(.dimmed)
-            Text(value).font(.system(size: 18, weight: .semibold)).rollingNumber(value)
-            if let detail { Text(detail).font(.system(size: 11.5)).foregroundStyle(.dimmed).rollingNumber(detail) }
+            Text(value).font(.system(size: 18, weight: .semibold))
+            if let detail { Text(detail).font(.system(size: 11.5)).foregroundStyle(.dimmed) }
         }
         .lineLimit(1).minimumScaleFactor(0.8)
         .frame(maxWidth: .infinity, alignment: .leading)

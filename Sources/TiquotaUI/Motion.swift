@@ -7,7 +7,7 @@ enum Motion {
     /// 选中项滑动、数值变化
     static let change = Animation.smooth(duration: 0.28)
     /// 圆环和柱子从零长出来
-    static let grow = Animation.smooth(duration: 0.6)
+    static let grow = Animation.smooth(duration: 0.45)
 }
 
 extension EnvironmentValues {
@@ -31,7 +31,7 @@ extension View {
     /// - Parameter order: 同一页里的顺序，后面的稍晚出现
     func entrance(_ order: Int = 0) -> some View { modifier(EntranceModifier(order: order)) }
 
-    /// 数字变化时逐位滚动。
+    /// 数字变化时逐位滚动。每一帧都要重画文字，只用在少数几个百分比上，明细里的大数字不用。
     func rollingNumber(_ value: String) -> some View { contentTransition(.numericText()).motion(value: value) }
 }
 

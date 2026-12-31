@@ -38,6 +38,12 @@ private func content(_ filter: DetailFilter = DetailFilter(), _ items: [UsageDet
 }
 
 @Suite struct DetailContentTests {
+    @Test func 数据相同时汇总结果完全相同() {
+        // 界面据此判断要不要刷新，行的顺序也必须一致
+        let first = content()
+        for _ in 0..<5 { #expect(content() == first) }
+    }
+
     @Test func 任意筛选下明细之和等于总计() {
         let all = content()
         var filters = [DetailFilter()]
@@ -197,30 +203,6 @@ private func content(_ filter: DetailFilter = DetailFilter(), _ items: [UsageDet
             == ["今天", "昨天", "12月29日", "2025年11月26日"])
         #expect(DisplayText.path("/h/me/a", home: "/h/me") == "~/a" && DisplayText.path("/h/me2/a", home: "/h/me") == "/h/me2/a")
     }
-
-    @Test func 价格列表() {
-        func price(_ vendor: String, _ model: String, _ input: Double) -> ModelPrice {
-            ModelPrice(vendor: vendor, model: model, standard: PriceSchedule(base: PriceRates(input: input, output: 1)))
-        }
-        let catalog = PricingCatalog(tables: [
-            PriceTable(source: .liteLLM, fetchedAt: now, models: [price("anthropic", "claude-opus-5-6", 4)]),
-            PriceTable(source: .modelsDev, fetchedAt: now, models: [price("anthropic", "claude-opus-5-6", 9), price("openai", "gpt-6", 2)]),
-        ])
-        func summary(_ model: String, _ provider: ProviderID, unpriced: Int = 0) -> UsageSummary {
-            UsageSummary(
-                key: model, provider: provider, requests: 5, tokens: TokenCounts(), usd: 1, unpricedRequests: unpriced, lastUsedAt: now)
-        }
-        let used = PriceRow.used(
-            [summary("claude-opus-5-6", .claude), summary("x", .codex, unpriced: 3), summary("claude-opus-5-6", .antigravity, unpriced: 4), summary("x", .claude, unpriced: 2)],
-            catalog: catalog, vendors: [.claude: ["anthropic"], .codex: ["openai"], .antigravity: ["gemini", "anthropic"]])
-        #expect(used.map(\.model) == ["claude-opus-5-6", "x"] && used[1].schedule == nil && used[1].unpricedRequests == 5)
-        // 有价格的模型也可能有没计入成本的请求
-        #expect(used[0].unpricedRequests == 4)
-        // 显示的是实际用来计价的来源
-        #expect(used[0].source == "LiteLLM" && used[0].schedule?.base.input == 4)
-        #expect(PriceRow.all(catalog).map(\.source) == ["LiteLLM", "models.dev"])
-        #expect(used[0].matches("OPUS 5.6") && used[0].matches("claude") && !used[0].matches("opus 5.5") && used[0].matches(""))
-    }
 }
 
 @MainActor @Suite struct DetailModelTests {
@@ -259,7 +241,7 @@ private func content(_ filter: DetailFilter = DetailFilter(), _ items: [UsageDet
         let store = try UsageStore(url: directory.appending(path: "db.sqlite"))
         let app = AppModel(defaults: defaults)
         app.providers = [ProviderDescriptor(id: .claude, displayName: "Claude")]
-        try await body(Setup(app: app, model: DetailModel(app: app, page: .details), store: store, directory: directory))
+        try await body(Setup(app: app, model: DetailModel(app: app), store: store, directory: directory))
     }
 
     @Test func 持续有新用量时仍会刷新() async throws {
@@ -283,6 +265,25 @@ private func content(_ filter: DetailFilter = DetailFilter(), _ items: [UsageDet
             }
             defer { updates.cancel() }
             #expect(await wait(3.5) { model.content!.total.requests > 1 })
+        }
+    }
+
+    @Test func 停用正在筛选的工具后取消筛选() async throws {
+        try await with { setup in
+            let (app, model) = (setup.app, setup.model)
+            app.providers.append(ProviderDescriptor(id: .codex, displayName: "Codex"))
+            app.store = setup.store
+            try await add(setup.store, "0")
+            model.filter.provider = .codex
+            func run() -> Task<Void, Never> { Task { await model.run() } }
+            var task = run()
+            #expect(await wait { model.content?.total.requests == 0 })
+            app.settings.disabledProviders = [.codex]
+            task.cancel()
+            task = run()
+            defer { task.cancel() }
+            #expect(await wait { model.content?.total.requests == 1 })
+            #expect(model.filter.provider == nil && model.table?.rows.count == 1)
         }
     }
 
@@ -310,11 +311,6 @@ private func content(_ filter: DetailFilter = DetailFilter(), _ items: [UsageDet
             #expect(await wait { model.error != nil })
             #expect(model.content == nil && model.staleContent == nil && model.table == nil)
             task.cancel()
-
-            let prices = Task { await model.runPrices() }
-            setup.app.prices = AppModel.PriceState(catalog: PricingCatalog(tables: []))
-            #expect(await wait { model.priceError != nil } && model.usedPrices == nil)
-            prices.cancel()
         }
     }
 
@@ -336,31 +332,24 @@ private func content(_ filter: DetailFilter = DetailFilter(), _ items: [UsageDet
                     events: [PricedEvent(event: event, usd: index % 4 == 3 ? nil : Double(index), priceRevision: "v")], replacing: false)
             }
             app.store = setup.store
-            let rates = PriceRates(input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5)
-            app.prices = AppModel.PriceState(catalog: PricingCatalog(tables: [PriceTable(
-                source: .liteLLM, fetchedAt: Date(),
-                models: [ModelPrice(vendor: "anthropic", model: "claude-opus-5-6", standard: PriceSchedule(base: rates))])]))
-            let tasks = [Task { await model.run() }, Task { await model.runPrices() }]
-            defer { tasks.forEach { $0.cancel() } }
-            #expect(await wait { model.content != nil && model.usedPrices != nil })
-            for page in DetailPage.allCases {
-                model.page = page
-                let view = NSHostingView(rootView: DetailRoot(model: model, window: { nil }))
-                view.sizingOptions = []
-                view.appearance = NSAppearance(named: .darkAqua)
-                view.frame = CGRect(x: 0, y: 0, width: 800, height: 900)
-                let window = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
-                window.isReleasedWhenClosed = false
-                window.contentView = view
-                try await Task.sleep(for: .milliseconds(300))
-                view.layoutSubtreeIfNeeded()
-                let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-                view.cacheDisplay(in: view.bounds, to: bitmap)
-                #expect(bitmap.size == view.bounds.size)
-                if let directory = ProcessInfo.processInfo.environment["TIQUOTA_SNAPSHOT_DIR"] {
-                    try bitmap.representation(using: .png, properties: [:])?
-                        .write(to: URL(filePath: directory).appending(path: "window-\(page.rawValue).png"))
-                }
+            let task = Task { await model.run() }
+            defer { task.cancel() }
+            #expect(await wait { model.content != nil })
+            let view = NSHostingView(rootView: DetailRoot(model: model, window: { nil }))
+            view.sizingOptions = []
+            view.appearance = NSAppearance(named: .darkAqua)
+            view.frame = CGRect(x: 0, y: 0, width: 800, height: 900)
+            let window = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = view
+            try await Task.sleep(for: .milliseconds(300))
+            view.layoutSubtreeIfNeeded()
+            let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            #expect(bitmap.size == view.bounds.size)
+            if let directory = ProcessInfo.processInfo.environment["TIQUOTA_SNAPSHOT_DIR"] {
+                try bitmap.representation(using: .png, properties: [:])?
+                    .write(to: URL(filePath: directory).appending(path: "window-details.png"))
             }
         }
     }

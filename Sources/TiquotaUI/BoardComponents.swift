@@ -160,9 +160,8 @@ struct BoardBackground<S: InsettableShape>: View {
                             ], startPoint: .top, endPoint: .bottom)
                             .frame(height: 100)
                     }
-                    shape.strokeBorder(LinearGradient(
-                        colors: [.white.opacity(blendsWithNotch ? 0 : 0.3), .white.opacity(0.16), .white.opacity(0.34)],
-                        startPoint: .top, endPoint: .bottom), lineWidth: 0.7)
+                    // 只能用纯色。渐变描边和面板一样大，高度变化的动画里每一帧都要用 CPU 重画，切换页面会卡顿
+                    shape.strokeBorder(.white.opacity(0.18), lineWidth: 0.7)
                 }
                 // 直接就位，由下面的黑色负责过渡
                 .transition(.identity)

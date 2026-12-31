@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import TiquotaCore
 
 /// 面板和菜单栏要显示的内容。只有数据和文字规则，不涉及界面，方便测试。
@@ -518,7 +519,18 @@ enum DisplayText {
     }
 
     /// `claude-opus-5-6` → `Opus 5.6`，`gpt-6.3-astra` → `GPT-6.3 Astra`，`gemini-4-neon` → `Gemini 4 Neon`。认不出的保持原样。
+    ///
+    /// 正则很慢，而明细里每个会话都要用到，所以每个模型只处理一次。
     static func modelName(_ id: String) -> String {
+        if let name = modelNames.withLock({ $0[id] }) { return name }
+        let name = makeModelName(id)
+        modelNames.withLock { $0[id] = name }
+        return name
+    }
+
+    private static let modelNames = Mutex<[String: String]>([:])
+
+    private static func makeModelName(_ id: String) -> String {
         if let match = id.wholeMatch(of: /claude-([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?(?:-\d{8})?(?:\[\w+\])?/) {
             return match.1.capitalized + " \(match.2)" + (match.3.map { ".\($0)" } ?? "")
         }

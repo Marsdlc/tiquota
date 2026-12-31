@@ -4,12 +4,6 @@ import TiquotaCore
 import TiquotaProviders
 import UniformTypeIdentifiers
 
-enum DetailPage: String, CaseIterable {
-    case details, prices
-
-    var title: String { self == .details ? "用量明细" : "价格" }
-}
-
 /// 明细窗口的状态。窗口关闭后释放。
 @MainActor @Observable
 final class DetailModel {
@@ -30,7 +24,6 @@ final class DetailModel {
     static let refreshInterval: Duration = .seconds(2)
 
     let app: AppModel
-    var page: DetailPage
     var range = DetailRange.month
     var filter = DetailFilter() { didSet { if filter != oldValue { update() } } }
     var grouping = DetailGrouping.project { didSet { if grouping != oldValue { updateTable() } } }
@@ -44,9 +37,6 @@ final class DetailModel {
     private(set) var error: String?
     private var loadedTitles: [LiveSession.ID: String] = [:]
     private(set) var export: Export?
-    /// nil 表示还没有读取
-    private(set) var usedPrices: [PriceRow]?
-    private(set) var priceError: String?
 
     @ObservationIgnored private var details: [UsageDetail] = []
     @ObservationIgnored private var resolver = ProjectResolver(paths: [String]())
@@ -59,10 +49,7 @@ final class DetailModel {
     /// 单独的一份，批量读取历史会话时不影响灵动岛的实时更新
     @ObservationIgnored private var titleSources: [ProviderID: any SessionTitleSource]?
 
-    init(app: AppModel, page: DetailPage) {
-        self.app = app
-        self.page = page
-    }
+    init(app: AppModel) { self.app = app }
 
     /// 窗口关闭时调用。
     func cancel() {
@@ -100,14 +87,27 @@ final class DetailModel {
         do {
             let details = try await store.details(from: interval.from, to: interval.to, providers: scope.providers)
             let known = details.isEmpty ? [] : try await store.projectPaths()
-            // 归并时要读取工作树的 `.git` 文件，不占用主线程
-            let resolver = await Task.detached {
-                ProjectResolver(paths: details.compactMap(\.project), known: known)
+            // 归并时要读取工作树的 `.git` 文件，汇总也要一些时间，都不占用主线程
+            let filter = filter
+            let (resolver, content) = await Task.detached {
+                let resolver = ProjectResolver(paths: details.compactMap(\.project), known: known)
+                return (resolver, DetailContent(
+                    details, resolver: resolver, filter: filter, order: scope.providers, interval: interval,
+                    calendar: scope.calendar))
             }.value
             guard !Task.isCancelled, scope == self.scope else { return }
             (self.details, self.resolver, self.interval, loadedScope, error) = (details, resolver, interval, scope, nil)
-            if let provider = filter.provider, !scope.providers.contains(provider) { filter.provider = nil }
-            update()
+            if let provider = self.filter.provider, !scope.providers.contains(provider) {
+                // 修改筛选条件时会重新汇总
+                return self.filter.provider = nil
+            }
+            if self.filter == filter {
+                if content != loadedContent { loadedContent = content }
+                updateTable()
+            } else {
+                // 汇总期间筛选条件变了
+                update()
+            }
         } catch {
             guard !Task.isCancelled else { return }
             (loadedScope, loadedContent, table, details) = (nil, nil, nil, [])
@@ -142,8 +142,9 @@ final class DetailModel {
 
     private func updateTable() {
         guard let rows = loadedContent?.rows[grouping] else { return table = nil }
-        table = DetailTable(
+        let new = DetailTable(
             sort.apply(rows), grouping: grouping, order: loadedScope?.providers ?? [], isExpanded: isExpanded)
+        if new != table { table = new }
     }
 
     // MARK: - 会话标题
@@ -224,78 +225,5 @@ final class DetailModel {
         try await Task.detached {
             try Data(DetailCSV.make(rows, grouping: grouping, titles: result).utf8).write(to: url, options: .atomic)
         }.value
-    }
-
-    // MARK: - 价格
-
-    /// 显示价格页期间一直运行。启用的工具或价格表变化时由界面重新调用。
-    func runPrices() async {
-        var version: Int?
-        while !Task.isCancelled {
-            if version != app.usageVersion, let store = app.store, let catalog = app.prices?.catalog {
-                version = app.usageVersion
-                await loadPrices(store, catalog)
-            }
-            try? await Task.sleep(for: version == nil ? .milliseconds(200) : Self.refreshInterval)
-        }
-    }
-
-    private func loadPrices(_ store: UsageStore, _ catalog: PricingCatalog) async {
-        let providers = app.enabledProviders
-        // 数据库里“没有指定工具”表示全部，不能用来查询
-        guard !providers.isEmpty else { return usedPrices = [] }
-        let vendors = Dictionary(uniqueKeysWithValues: app.providers.map { ($0.id, $0.logs?.priceVendors ?? []) })
-        do {
-            let summaries = try await store.summarize(by: .model, providers: providers)
-            guard !Task.isCancelled else { return }
-            (usedPrices, priceError) = (PriceRow.used(summaries, catalog: catalog, vendors: vendors), nil)
-        } catch {
-            guard !Task.isCancelled else { return }
-            (usedPrices, priceError) = (nil, "无法读取用量：\(error)")
-        }
-    }
-}
-
-/// 价格页的一行。
-struct PriceRow: Equatable, Identifiable {
-    let id: String
-    let model: String
-    /// nil 表示没有价格
-    var schedule: PriceSchedule?
-    var source = ""
-    /// 没有计入成本的请求。有价格时也可能有，例如用了无法识别的服务等级
-    var unpricedRequests = 0
-
-    /// 用过的模型，按成本从高到低。
-    static func used(
-        _ summaries: [UsageSummary], catalog: PricingCatalog, vendors: [ProviderID: [String]]
-    ) -> [PriceRow] {
-        var rows: [PriceRow] = []
-        for summary in summaries {
-            let match = summary.provider.flatMap { catalog.match(model: summary.key, vendors: vendors[$0] ?? []) }
-            var new = match.map(row) ?? PriceRow(id: "unknown/" + summary.key, model: summary.key)
-            new.unpricedRequests = summary.unpricedRequests
-            // 不同工具用同一个模型时只列一次
-            if let index = rows.firstIndex(where: { $0.id == new.id }) {
-                rows[index].unpricedRequests += new.unpricedRequests
-            } else {
-                rows.append(new)
-            }
-        }
-        return rows
-    }
-
-    static func all(_ catalog: PricingCatalog) -> [PriceRow] { catalog.prices.map(row) }
-
-    private static func row(_ match: PricingCatalog.Match) -> PriceRow {
-        PriceRow(
-            id: match.price.vendor + "/" + match.price.model, model: match.price.model, schedule: match.price.standard,
-            source: match.source == .liteLLM ? "LiteLLM" : match.source.rawValue)
-    }
-
-    /// 名称里包含全部关键词，不区分大小写。
-    func matches(_ search: String) -> Bool {
-        let name = (model + " " + DisplayText.modelName(model)).lowercased()
-        return search.lowercased().split(separator: " ").allSatisfy { name.contains($0) }
     }
 }

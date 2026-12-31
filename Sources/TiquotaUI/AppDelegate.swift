@@ -29,7 +29,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         NSApp.setActivationPolicy(.accessory)
         NSApp.mainMenu = Self.mainMenu()
-        let showDetails: (ProviderID?) -> Void = { [weak self] in self?.details.show(.details, provider: $0) }
+        let showDetails: (ProviderID?) -> Void = { [weak self] in self?.details.show(provider: $0) }
         panel = PanelController(model: model, onSettings: { [weak self] in self?.showSettings() }, onDetails: showDetails)
         statusItem = StatusItemController(model: model, onClick: { [weak self] in self?.statusItemClicked() })
         island = IslandController(model: model, onSettings: { [weak self] in self?.showSettings() }, onDetails: showDetails)
@@ -52,11 +52,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             // 开发时自动打开面板并固定，方便截图核对：panel 为菜单栏面板，其他值为灵动岛
             switch ProcessInfo.processInfo.environment["TIQUOTA_OPEN_PANEL"] {
             case nil: break
-            case "details": details.show(.details)
+            case "details": details.show()
             case "details-model", "details-session":
-                details.show(.details)
+                details.show()
                 details.select(ProcessInfo.processInfo.environment["TIQUOTA_OPEN_PANEL"] == "details-model" ? .model : .session)
-            case "prices": details.show(.prices)
             case "alert": showTestAlert()
             case "menu": showMenu()
             case "update":
@@ -198,7 +197,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         showSettings(.general)
         Task { await model.updates.install(release) }
     }
-    @objc private func openDetails() { details.show(.details) }
+    @objc private func openDetails() { details.show() }
 
     private func showSettings(_ tab: SettingsTab? = nil) { settings.show(tab) }
 

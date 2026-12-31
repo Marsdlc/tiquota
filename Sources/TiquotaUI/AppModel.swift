@@ -18,7 +18,6 @@ final class AppModel {
     private var report: UsageReport?
     /// 用量每次变化后加 1，明细窗口据此重新读取
     var usageVersion = 0
-    var prices: PriceState?
     /// 长时间没有会话，已暂停自动刷新额度
     private(set) var isDormant = false
     /// 数据库无法使用时的说明，不影响额度功能
@@ -335,7 +334,6 @@ final class AppModel {
         self.updater = updater
         let ingestor = LogIngestor(sources: providers.compactMap(\.logs), store: store, catalog: await updater.catalog)
         self.ingestor = ingestor
-        await loadPrices()
         let monitor = monitor
         await monitor.setExcluded(settings.disabledProviders)
         let snapshots = await monitor.updates()
@@ -366,48 +364,16 @@ final class AppModel {
 
     // MARK: - 价格
 
-    struct PriceState {
-        var catalog: PricingCatalog
-        /// 最近一次确认有效的时间，只有内置价格时为 nil
-        var checkedAt: Date?
-        var isUpdating = false
-        var error: String?
-    }
-
-    private func loadPrices() async {
-        guard let updater else { return }
-        let (catalog, checkedAt) = (await updater.catalog, await updater.checkedAt)
-        if prices == nil { prices = PriceState(catalog: catalog) }
-        prices?.catalog = catalog
-        prices?.checkedAt = checkedAt
-    }
-
-    /// - Parameter force: 用户要求立即更新，不等 24 小时
-    func updatePrices(force: Bool = false) async {
-        guard let updater, let ingestor, prices?.isUpdating != true else { return }
-        prices?.isUpdating = true
-        defer { prices?.isUpdating = false }
-        let outcomes = await updater.refresh(force: force)
-        if outcomes.contains(where: { $0.result == .updated }) { needsRepricing = true }
-        var failures = outcomes.compactMap { outcome -> String? in
-            guard case .failed(let reason) = outcome.result else { return nil }
-            return "\(outcome.source.rawValue)：\(reason)"
-        }
-        let retries = needsRepricing
-        if needsRepricing {
-            do {
-                // 只为之前没有价格的请求补算，已有的成本不变
-                try await ingestor.setCatalog(await updater.catalog)
-                needsRepricing = false
-                await updateCost()
-            } catch {
-                // 价格表已经保存，之后不会再下载，所以要记住下次重试
-                failures.append("补算成本：\(error)")
-            }
-        }
-        await loadPrices()
-        // 没到更新时间时什么也没做，保留上次的结果
-        if !outcomes.isEmpty || retries { prices?.error = failures.isEmpty ? nil : failures.joined(separator: "\n") }
+    /// 满 24 小时才会真正下载。下载失败时继续使用原来的价格。
+    private func updatePrices() async {
+        guard let updater, let ingestor else { return }
+        if await updater.refresh().contains(where: { $0.result == .updated }) { needsRepricing = true }
+        guard needsRepricing else { return }
+        // 只为之前没有价格的请求补算，已有的成本不变。
+        // 价格表已经保存，之后不会再下载，所以失败时要记住下次重试
+        guard (try? await ingestor.setCatalog(await updater.catalog)) != nil else { return }
+        needsRepricing = false
+        await updateCost()
     }
 
     /// 收到会话状态，包括开始监听时的第一次。

@@ -352,6 +352,15 @@ private final class IslandPanel: NSPanel {
 /// 窗口不在前台时，第一次点击也能直接操作按钮。
 final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    /// 放在工具栏里时固定大小。否则里面播放动画时，系统每一帧都会重排整个工具栏，切换页面会卡顿。
+    func fixSize() {
+        let size = fittingSize
+        sizingOptions = []
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: size.width), heightAnchor.constraint(equalToConstant: size.height),
+        ])
+    }
 }
 
 private final class PointerTrackingView: NSView {

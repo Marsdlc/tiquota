@@ -138,7 +138,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
         guard let state else { return nil }
         let item = NSToolbarItem(itemIdentifier: identifier)
         let view = FirstMouseHostingView(rootView: TabSwitcher(state: state))
-        view.sizingOptions = [.intrinsicContentSize]
+        view.fixSize()
         item.view = view
         item.isBordered = false
         return item

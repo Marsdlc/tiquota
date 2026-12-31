@@ -3,11 +3,9 @@ import SwiftUI
 import TiquotaCore
 import TiquotaProviders
 
-/// 用量明细和价格的独立窗口。只在打开时创建内容，关闭后释放。
+/// 用量明细的独立窗口。只在打开时创建内容，关闭后释放。
 @MainActor
-final class DetailWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate {
-    private static let pageItem = NSToolbarItem.Identifier("page")
-
+final class DetailWindowController: NSObject, NSWindowDelegate {
     private let app: AppModel
     private var window: NSWindow?
     private var model: DetailModel?
@@ -15,12 +13,11 @@ final class DetailWindowController: NSObject, NSWindowDelegate, NSToolbarDelegat
     init(model: AppModel) { app = model }
 
     /// - Parameter provider: 只看这家工具
-    func show(_ page: DetailPage, provider: ProviderID? = nil) {
+    func show(provider: ProviderID? = nil) {
         if let model {
-            model.page = page
             model.filter.provider = provider
         } else {
-            let model = DetailModel(app: app, page: page)
+            let model = DetailModel(app: app)
             model.filter.provider = provider
             self.model = model
             window = makeWindow(model)
@@ -40,7 +37,6 @@ final class DetailWindowController: NSObject, NSWindowDelegate, NSToolbarDelegat
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false)
         window.title = "Tiquota 用量明细"
-        window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.appearance = NSAppearance(named: .darkAqua)
         window.isOpaque = false
@@ -48,12 +44,6 @@ final class DetailWindowController: NSObject, NSWindowDelegate, NSToolbarDelegat
         window.minSize = NSSize(width: 800, height: 480)
         window.isReleasedWhenClosed = false
         window.delegate = self
-        let toolbar = NSToolbar(identifier: "details")
-        toolbar.delegate = self
-        toolbar.displayMode = .iconOnly
-        toolbar.centeredItemIdentifiers = [Self.pageItem]
-        window.toolbar = toolbar
-        window.toolbarStyle = .unified
         let hosting = NSHostingView(rootView: DetailRoot(model: model, window: { [weak window] in window })
             .environment(\.animatesEntrance, true))
         hosting.sizingOptions = []
@@ -65,36 +55,9 @@ final class DetailWindowController: NSObject, NSWindowDelegate, NSToolbarDelegat
 
     func windowWillClose(_ notification: Notification) {
         model?.cancel()
-        window?.toolbar = nil
         window?.contentView = nil
         window = nil
         model = nil
-    }
-
-    // MARK: - 工具栏
-
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [Self.pageItem] }
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [Self.pageItem] }
-
-    func toolbar(
-        _ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool
-    ) -> NSToolbarItem? {
-        guard let model else { return nil }
-        let item = NSToolbarItem(itemIdentifier: identifier)
-        let view = FirstMouseHostingView(rootView: PageSwitcher(model: model))
-        view.sizingOptions = [.intrinsicContentSize]
-        item.view = view
-        item.isBordered = false
-        return item
-    }
-}
-
-private struct PageSwitcher: View {
-    @Bindable var model: DetailModel
-
-    var body: some View {
-        SegmentedPills(options: DetailPage.allCases, title: \.title, selection: $model.page)
-            .padding(.horizontal, 4).environment(\.colorScheme, .dark)
     }
 }
 
@@ -103,16 +66,11 @@ struct DetailRoot: View {
     let window: () -> NSWindow?
 
     var body: some View {
-        Group {
-            switch model.page {
-            case .details: DetailPageView(model: model, window: window).entrance()
-            case .prices: PricePageView(model: model).entrance()
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .font(.system(size: 12.5)).monospacedDigit().foregroundStyle(.white)
-        .background { WindowBackground() }
-        .environment(\.colorScheme, .dark)
+        DetailPageView(model: model, window: window).entrance()
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .font(.system(size: 12.5)).monospacedDigit().foregroundStyle(.white)
+            .background { WindowBackground() }
+            .environment(\.colorScheme, .dark)
     }
 }
 
@@ -137,8 +95,8 @@ private struct DetailPageView: View {
                     }
                     .padding(.bottom, 14)
                 }
-                // 切换范围后、读取完成前，旧内容变淡且不能操作
-                .opacity(model.content == nil ? 0.45 : 1).motion(value: model.content == nil).disabled(model.content == nil)
+                // 切换范围后、读取完成前，旧内容变淡且不能操作。不加过渡：内容多，逐帧重画会卡顿
+                .opacity(model.content == nil ? 0.45 : 1).disabled(model.content == nil)
             } else {
                 Text(model.error ?? model.app.problem ?? "正在读取用量…").foregroundStyle(.dimmed)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -628,151 +586,4 @@ private struct DetailRowView: View {
 struct Separator: View {
     let opacity: Double
     var body: some View { Rectangle().fill(.white.opacity(opacity)).frame(height: 0.7) }
-}
-
-// MARK: - 价格
-
-private struct PricePageView: View {
-    enum Scope: CaseIterable { case used, all }
-
-    /// 需要重新读取的条件
-    private struct Query: Equatable {
-        let providers: [ProviderID]
-        let checkedAt: Date?
-        let isReady: Bool
-    }
-
-    let model: DetailModel
-    private var app: AppModel { model.app }
-    @State private var scope = Scope.used
-    @State private var search = ""
-
-    private static let columns: [(title: String, width: CGFloat, value: @Sendable (PriceRates) -> Double?)] = [
-        ("输入", 72, { $0.input }), ("输出", 72, { $0.output }), ("缓存读取", 88, { $0.cacheRead }),
-        ("写入 5 分钟", 96, { $0.cacheWrite }), ("写入 1 小时", 96, { $0.cacheWrite1h }),
-    ]
-
-    var body: some View {
-        let all = app.prices.map { PriceRow.all($0.catalog) } ?? []
-        let used = model.usedPrices ?? []
-        let rows = (scope == .used ? used : all).filter { $0.matches(search) }
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.dimmed)
-                    TextField("搜索模型", text: $search).textFieldStyle(.plain)
-                }
-                .padding(.horizontal, 10).frame(width: 200, height: 24)
-                .background(.white.opacity(0.1), in: Capsule())
-                SegmentedPills(
-                    options: Scope.allCases, title: { $0 == .used ? "用过的 \(used.count)" : "全部 \(all.count)" }, selection: $scope)
-                Spacer(minLength: 8)
-                if let error = app.prices?.error {
-                    Label("更新失败", systemImage: "exclamationmark.triangle.fill").labelStyle(TightLabelStyle())
-                        .foregroundStyle(PanelContent.Level.warning.color).help(error + "\n继续使用上次的价格")
-                } else {
-                    Text(updateNote).foregroundStyle(.dimmed)
-                }
-                Button { Task { await app.updatePrices(force: true) } } label: {
-                    Label(app.prices?.isUpdating == true ? "正在更新…" : "立即更新", systemImage: "arrow.clockwise").labelStyle(TightLabelStyle())
-                }
-                .buttonStyle(PillButtonStyle(height: 24)).disabled(app.prices?.isUpdating != false)
-            }
-            .font(.system(size: 11.5, weight: .medium))
-            .padding(.horizontal, 20).padding(.top, 4).padding(.bottom, 12)
-            header
-            ScrollView(.vertical) {
-                LazyVStack(spacing: 0) {
-                    ForEach(rows) { PriceRowView(row: $0, columns: Self.columns) }
-                    if rows.isEmpty {
-                        Text(emptyNote).foregroundStyle(.dimmed).padding(.vertical, 30)
-                    }
-                }
-            }
-            Separator(opacity: 0.14)
-            Text("单位：美元 / 百万 token。价格每天自动更新，只用于之后的请求，不改变已经算好的成本。")
-                .font(.system(size: 11)).foregroundStyle(.dimmed)
-                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.vertical, 9)
-        }
-        .task(id: Query(providers: app.enabledProviders, checkedAt: app.prices?.checkedAt, isReady: app.prices != nil)) {
-            await model.runPrices()
-        }
-    }
-
-    private var emptyNote: String {
-        if scope == .used, let error = model.priceError ?? app.problem { return error }
-        if scope == .used ? model.usedPrices == nil : app.prices == nil { return "正在读取…" }
-        return search.isEmpty ? "还没有用量" : "没有找到匹配的模型"
-    }
-
-    private var header: some View {
-        HStack(spacing: 0) {
-            Text("模型").frame(maxWidth: .infinity, alignment: .leading)
-            ForEach(Self.columns, id: \.title) { Text($0.title).frame(width: $0.width, alignment: .trailing) }
-            Text("来源").padding(.leading, 24).frame(width: 176, alignment: .leading)
-        }
-        .font(.system(size: 11, weight: .medium)).foregroundStyle(.dimmed)
-        .padding(.horizontal, 20).padding(.bottom, 6)
-    }
-
-    private var updateNote: String {
-        guard let checked = app.prices?.checkedAt else { return "正在使用内置价格" }
-        return DisplayText.day(checked, now: Date()) + checked.formatted(
-            Date.FormatStyle(locale: Locale(identifier: "zh_CN")).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)) + " 更新"
-    }
-}
-
-private struct PriceRowView: View {
-    let row: PriceRow
-    let columns: [(title: String, width: CGFloat, value: @Sendable (PriceRates) -> Double?)]
-    @State private var isHovering = false
-
-    var body: some View {
-        HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(DisplayText.modelName(row.model)).fontWeight(.semibold)
-                Text(row.model).font(.system(size: 10.5)).foregroundStyle(.dimmed).textSelection(.enabled)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if let schedule = row.schedule {
-                ForEach(columns, id: \.title) { column in
-                    Text(column.value(schedule.base).map(Self.price) ?? "—").frame(width: column.width, alignment: .trailing)
-                }
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(row.source)
-                    if row.unpricedRequests > 0 {
-                        Text("\(row.unpricedRequests) 次请求没有计入成本").font(.system(size: 10.5))
-                            .foregroundStyle(PanelContent.Level.warning.color)
-                    } else if let tier = schedule.tiers.first {
-                        Text("超过 \(tier.above / 1000)K 上下文另计").font(.system(size: 10.5))
-                    }
-                }
-                .foregroundStyle(.dimmed).padding(.leading, 24).frame(width: 176, alignment: .leading)
-            } else {
-                Text(row.unpricedRequests > 0 ? "没有价格，\(row.unpricedRequests) 次请求没有计入成本" : "目前没有价格")
-                    .foregroundStyle(.dimmed)
-            }
-        }
-        .lineLimit(1)
-        .padding(.horizontal, 20).frame(height: 44)
-        .background(row.schedule == nil ? PanelContent.Level.warning.color.opacity(0.07) : .white.opacity(isHovering ? 0.05 : 0))
-        .overlay(alignment: .top) { Separator(opacity: 0.08) }
-        .contentShape(Rectangle())
-        .onHover { isHovering = $0 }
-        .help(help)
-        .accessibilityElement(children: .combine)
-    }
-
-    private static func price(_ value: Double) -> String {
-        value.formatted(.number.locale(Locale(identifier: "en_US")).precision(.significantDigits(1...6)))
-    }
-
-    /// 各档的完整价格
-    private var help: String {
-        let note = row.unpricedRequests > 0 && row.schedule != nil ? ["使用了无法识别的服务等级，单价未知"] : []
-        return ([row.model] + note + (row.schedule?.tiers ?? []).map { tier in
-            "上下文超过 \(tier.above.formatted(.number.locale(Locale(identifier: "en_US")))) 时，整个请求按此计价：\n"
-                + columns.compactMap { column in column.value(tier.rates).map { "\(column.title) \(Self.price($0))" } }.joined(separator: "，")
-        }).joined(separator: "\n")
-    }
 }

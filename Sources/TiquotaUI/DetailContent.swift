@@ -160,7 +160,7 @@ struct DetailContent: Equatable {
             projectCosts[resolver.identity(of: detail.project), default: 0] += detail.usd
             modelCosts[detail.model, default: 0] += detail.usd
         }
-        projects = projectCosts.sorted { ($1.value, $0.key.name) < ($0.value, $1.key.name) }.map(\.key)
+        projects = projectCosts.sorted { ($1.value, $0.key.name, $0.key.id) < ($0.value, $1.key.name, $1.key.id) }.map(\.key)
         models = modelCosts.sorted { ($1.value, $0.key) < ($0.value, $1.key) }.map(\.key)
 
         let selected = details.filter { detail in
@@ -218,6 +218,8 @@ struct DetailContent: Equatable {
             row.lastUsedAt = items.map(\.lastUsedAt).max() ?? .distantPast
             return row
         }
+        // 字典的顺序每次都不同，固定下来才能判断内容有没有变化
+        .sorted { $0.id < $1.id }
     }
 
     /// 天数较多时按周或按月合并，柱子才不会太细。没有用量的日子也保留位置。

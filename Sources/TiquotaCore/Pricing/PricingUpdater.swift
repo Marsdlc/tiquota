@@ -47,9 +47,6 @@ public actor PricingUpdater {
         PricingCatalog(tables: Self.endpoints.compactMap { tables[$0.0] } + [PricingCatalog.bundledTable])
     }
 
-    /// 最近一次确认价格有效的时间。只有内置价格时为 nil。
-    public var checkedAt: Date? { lastCheck.values.max() }
-
     /// 更新超过 24 小时的价格表。`force` 为 true 时立即更新全部。
     @discardableResult
     public func refresh(force: Bool = false) async -> [Outcome] {
