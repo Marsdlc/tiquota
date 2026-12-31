@@ -62,6 +62,31 @@ private func withDirectory(_ body: (URL) async throws -> Void) async throws {
         }
     }
 
+    @Test func 明细与汇总一致() async throws {
+        try await withDirectory { directory in
+            let store = try UsageStore(url: directory.appending(path: "db.sqlite"))
+            try await commit(store, "/a", [
+                event("1", at: 0), event("2", at: 60), event("3", at: 120, model: "n"), event("4", at: 180, project: nil),
+                event("5", session: "s2", at: 86_400),
+            ])
+            try await commit(store, "/b", [event("6", at: 90)], usd: nil)
+            let all = try await store.details(from: .distantPast, to: .distantFuture, providers: [sample])
+            #expect(all.count == 4 && all.reduce(0) { $0 + $1.requests } == 6 && all.reduce(0) { $0 + $1.unpricedRequests } == 1)
+            let total = try #require(UsageSummary.total(of: try await store.summarize(by: .provider), key: ""))
+            #expect(all.reduce(TokenCounts()) { $0 + $1.tokens } == total.tokens && all.reduce(0) { $0 + $1.usd } == total.usd)
+            let main = all.first { $0.requests == 3 }
+            #expect(main?.project == "/p" && main?.logPath == "/a" && main?.lastUsedAt == start + 90)
+            // 结束时间不包含在内
+            #expect(try await store.details(from: start, to: start + 60, providers: [sample]).map(\.requests) == [1])
+            #expect(try await store.details(from: .distantPast, to: .distantFuture, providers: []).isEmpty)
+            #expect(try await store.projectPaths() == ["/p"])
+            // 日志删除后统计仍在，只是没有路径
+            try await store.forgetFiles(["/a", "/b"])
+            let kept = try await store.details(from: .distantPast, to: .distantFuture, providers: [sample])
+            #expect(kept.count == 4 && kept.allSatisfy { $0.logPath == nil })
+        }
+    }
+
     @Test func 重复写入结果不变且重启后可读取() async throws {
         try await withDirectory { directory in
             let url = directory.appending(path: "sub/db.sqlite")

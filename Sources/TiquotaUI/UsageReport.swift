@@ -72,12 +72,18 @@ struct UsageReport: Equatable {
         today = calendar.startOfDay(for: now)
         var days: [ProviderID: [Date: UsageTotal]] = [:]
         for row in rows {
-            let parts = row.day.split(separator: "-").compactMap { Int($0) }
-            guard parts.count == 3, let date = calendar.date(
-                from: DateComponents(year: parts[0], month: parts[1], day: parts[2])) else { continue }
-            days[row.provider, default: [:]][calendar.startOfDay(for: date), default: UsageTotal()].add(row)
+            guard let date = Self.date(row.day, calendar: calendar) else { continue }
+            days[row.provider, default: [:]][date, default: UsageTotal()].add(row)
         }
         self.days = days
+    }
+
+    /// 数据库给出的日期，例如 `2026-12-31`，换算成当天零点。
+    static func date(_ day: String, calendar: Calendar) -> Date? {
+        let parts = day.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
+            .map { calendar.startOfDay(for: $0) }
     }
 
     static func == (a: UsageReport, b: UsageReport) -> Bool {

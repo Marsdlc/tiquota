@@ -475,6 +475,25 @@ enum DisplayText {
         }
     }
 
+    /// 用户目录缩写成 `~`。
+    static func path(_ path: String, home: String = NSHomeDirectory()) -> String {
+        path == home ? "~" : path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
+    }
+
+    /// 例如“今天”“昨天”“12月22日”，不是今年时带上年份。
+    static func day(_ date: Date, now: Date, calendar: Calendar = .local) -> String {
+        let days = calendar.dateComponents(
+            [.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: now)).day ?? 0
+        switch days {
+        case 0: return "今天"
+        case 1: return "昨天"
+        default:
+            let year = calendar.component(.year, from: date)
+            let parts = calendar.dateComponents([.month, .day], from: date)
+            return (year == calendar.component(.year, from: now) ? "" : "\(year)年") + "\(parts.month!)月\(parts.day!)日"
+        }
+    }
+
     static func tokens(_ count: Int) -> String {
         let value = Double(count)
         // 按进位后的结果选单位，避免出现 1000.0K
@@ -486,13 +505,16 @@ enum DisplayText {
         }
     }
 
-    /// `claude-opus-5-6` → `Opus 5.6`，`gpt-6.3-astra` → `GPT-6.3 Astra`。认不出的保持原样。
+    /// `claude-opus-5-6` → `Opus 5.6`，`gpt-6.3-astra` → `GPT-6.3 Astra`，`gemini-4-neon` → `Gemini 4 Neon`。认不出的保持原样。
     static func modelName(_ id: String) -> String {
         if let match = id.wholeMatch(of: /claude-([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?(?:-\d{8})?(?:\[\w+\])?/) {
             return match.1.capitalized + " \(match.2)" + (match.3.map { ".\($0)" } ?? "")
         }
         if let match = id.wholeMatch(of: /gpt-([\d.]+)((?:-[a-z]+)*)/) {
             return "GPT-\(match.1)" + match.2.replacing("-", with: " ").capitalized
+        }
+        if let match = id.wholeMatch(of: /gemini((?:-[\d.]+)?(?:-[a-z]+)+)/) {
+            return "Gemini" + match.1.replacing("-", with: " ").capitalized
         }
         return id
     }

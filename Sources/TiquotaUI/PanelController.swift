@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import TiquotaCore
 
 /// 菜单栏图标下方的面板，在没有刘海的屏幕上使用。内容与灵动岛相同。
 /// 只在打开时创建内容，关闭后释放，平时不占用资源。
@@ -9,6 +10,7 @@ final class PanelController {
 
     private let model: AppModel
     private let onSettings: () -> Void
+    private let onDetails: (ProviderID?) -> Void
     private let board = BoardState()
     private var panel: NSPanel?
     private var monitors: [Any] = []
@@ -19,8 +21,9 @@ final class PanelController {
 
     var isOpen: Bool { panel != nil }
 
-    init(model: AppModel, onSettings: @escaping () -> Void) {
+    init(model: AppModel, onSettings: @escaping () -> Void, onDetails: @escaping (ProviderID?) -> Void) {
         self.model = model
+        self.onDetails = onDetails
         self.onSettings = onSettings
         // 屏幕变化后，定位点和可用范围都不再有效
         NotificationCenter.default.addObserver(
@@ -57,6 +60,9 @@ final class PanelController {
             model: model, board: board, onSettings: { [weak self] in
                 self?.close()
                 self?.onSettings()
+            }, onDetails: { [weak self] in
+                self?.close()
+                self?.onDetails($0)
             }, onClose: { [weak self] in self?.close() }, onResize: { [weak self] in self?.resize(to: $0) }))
         hosting.sizingOptions = []
         panel.contentView = hosting
@@ -121,6 +127,7 @@ private struct PanelRoot: View {
     let model: AppModel
     let board: BoardState
     let onSettings: () -> Void
+    let onDetails: (ProviderID?) -> Void
     let onClose: () -> Void
     let onResize: (CGSize) -> Void
 
@@ -131,7 +138,8 @@ private struct PanelRoot: View {
         TimelineView(.periodic(from: .now, by: isActive ? 1 : 15)) { context in
             ScrollView(.vertical) {
                 LiveBoardView(
-                    model: model, state: board, now: max(context.date, Date()), onSettings: onSettings, onClose: onClose)
+                    model: model, state: board, now: max(context.date, Date()), onSettings: onSettings,
+                    onDetails: onDetails, onClose: onClose)
                     .padding(.top, Self.topPadding)
                     .onGeometryChange(for: CGSize.self) { $0.size } action: { onResize($0) }
             }

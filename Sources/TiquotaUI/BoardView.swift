@@ -7,13 +7,15 @@ struct LiveBoardView: View {
     let state: BoardState
     var now = Date()
     var onSettings: () -> Void = {}
+    var onDetails: (ProviderID?) -> Void = { _ in }
     var onClose: () -> Void = {}
 
     var body: some View {
         let input = model.displayInput(now: now)
         BoardView(
             content: input.panel(), state: state, providers: input.enabled, report: model.report(now: now),
-            onRefresh: model.refresh, onSettings: onSettings, onClose: onClose, observeUsage: model.observeUsage)
+            onRefresh: model.refresh, onSettings: onSettings, onDetails: onDetails, onClose: onClose,
+            observeUsage: model.observeUsage)
             // Codex 改名时不会写会话日志，打开面板时补查一次
             .onAppear { model.updateTitles() }
     }
@@ -36,6 +38,8 @@ struct BoardView: View {
     var report: UsageReport?
     var onRefresh: () -> Void = {}
     var onSettings: () -> Void = {}
+    /// 打开明细窗口，参数为正在查看的工具
+    var onDetails: (ProviderID?) -> Void = { _ in }
     var onClose: () -> Void = {}
     /// 用量页显示期间一直运行，消失时取消
     var observeUsage: () async -> Void = {}
@@ -122,7 +126,12 @@ struct BoardView: View {
                 }
             }
             Spacer(minLength: 0)
-            if state.page == .sessions { Text(content.sessionStates) }
+            if case .usage(let provider) = state.page {
+                Button { onDetails(provider) } label: { Image(systemName: "tablecells") }
+                    .help("用量明细").accessibilityLabel("用量明细")
+            } else {
+                Text(content.sessionStates)
+            }
             Button(action: onRefresh) { Image(systemName: "arrow.clockwise") }
                 .disabled(content.isRefreshing).help("立即更新额度，\(content.updateNote)").accessibilityLabel("立即更新")
             Button(action: onSettings) { Image(systemName: "gearshape") }

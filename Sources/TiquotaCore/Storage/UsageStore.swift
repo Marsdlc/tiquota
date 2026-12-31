@@ -85,6 +85,39 @@ public struct DailyUsage: Sendable, Equatable {
     }
 }
 
+/// 一个会话在一个自然日里使用一个模型的用量。明细页的全部表格和图表都由它汇总得出。
+public struct UsageDetail: Sendable, Equatable {
+    /// 本地时区的日期，例如 `2026-12-31`
+    public let day: String
+    public let session: LiveSession.ID
+    public let project: String?
+    public let model: String
+    public let tokens: TokenCounts
+    /// 已定价部分的成本
+    public let usd: Double
+    public let requests: Int
+    public let unpricedRequests: Int
+    public let lastUsedAt: Date
+    /// 会话日志的路径，用来读取标题。日志已经删除时为 nil
+    public let logPath: String?
+
+    public init(
+        day: String, session: LiveSession.ID, project: String?, model: String, tokens: TokenCounts, usd: Double,
+        requests: Int = 1, unpricedRequests: Int = 0, lastUsedAt: Date, logPath: String? = nil
+    ) {
+        self.day = day
+        self.session = session
+        self.project = project
+        self.model = model
+        self.tokens = tokens
+        self.usd = usd
+        self.requests = requests
+        self.unpricedRequests = unpricedRequests
+        self.lastUsedAt = lastUsedAt
+        self.logPath = logPath
+    }
+}
+
 /// 用量数据库。
 ///
 /// 只保存 token 数、时间、模型、会话 ID 和项目路径，不保存提示词、回复、工具参数和账号信息。
@@ -433,6 +466,34 @@ public actor UsageStore {
                 day: row.text(0), provider: ProviderID(rawValue: row.text(1)), tokens: Self.tokens(row, from: 2),
                 usd: row.double(8), requests: Int(row.int(9)), unpricedRequests: Int(row.int(10)))
         }
+    }
+
+    /// 明细。时间范围为 `[from, to)`。
+    public func details(from: Date, to: Date, providers: [ProviderID]) throws -> [UsageDetail] {
+        guard !providers.isEmpty else { return [] }
+        return try database.query("""
+            SELECT \(UsageGrouping.localDay) AS day, event.provider, session_id, project, model,
+                sum(input), sum(cache_read), sum(cache_write), sum(cache_write_1h), sum(output), sum(reasoning),
+                total(cost_usd), count(*), sum(cost_usd IS NULL), max(ended_at), min(log_file.path)
+            FROM usage_event AS event LEFT JOIN log_file ON log_file.id = event.file_id
+            WHERE ended_at >= ? AND ended_at < ?
+                AND event.provider IN (\(providers.map { _ in "?" }.joined(separator: ", ")))
+            GROUP BY day, event.provider, session_id, project, model
+            ORDER BY day, event.provider, session_id, project, model
+            """, [.real(from.timeIntervalSince1970), .real(to.timeIntervalSince1970)] + providers.map { .text($0.rawValue) }
+        ) { row in
+            UsageDetail(
+                day: row.text(0),
+                session: LiveSession.ID(provider: ProviderID(rawValue: row.text(1)), sessionID: row.text(2)),
+                project: row.optionalText(3), model: row.text(4), tokens: Self.tokens(row, from: 5),
+                usd: row.double(11), requests: Int(row.int(12)), unpricedRequests: Int(row.int(13)),
+                lastUsedAt: Date(timeIntervalSince1970: row.double(14)), logPath: row.optionalText(15))
+        }
+    }
+
+    /// 全部出现过的项目目录，用来归并工作树。
+    public func projectPaths() throws -> [String] {
+        try database.query("SELECT DISTINCT project FROM usage_event WHERE project IS NOT NULL") { $0.text(0) }
     }
 
     /// 指定会话的累计 token 总量。没有记录的会话不在结果里。

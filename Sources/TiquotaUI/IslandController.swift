@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import TiquotaCore
 
 /// 灵动岛的状态。由控制器修改，界面只读取。
 @MainActor @Observable
@@ -22,6 +23,7 @@ final class IslandController {
     let state = IslandState()
     private let model: AppModel
     private let onSettings: () -> Void
+    private let onDetails: (ProviderID?) -> Void
     private var panel: IslandPanel?
     private var targetSize = CGSize.zero
     private var settleTask: Task<Void, Never>?
@@ -36,8 +38,9 @@ final class IslandController {
     /// 灵动岛所在的屏幕
     var screen: NSScreen? { NSScreen.screens.first { $0.frame == state.geometry?.screen } }
 
-    init(model: AppModel, onSettings: @escaping () -> Void) {
+    init(model: AppModel, onSettings: @escaping () -> Void, onDetails: @escaping (ProviderID?) -> Void) {
         self.model = model
+        self.onDetails = onDetails
         self.onSettings = onSettings
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
@@ -89,6 +92,9 @@ final class IslandController {
             onSettings: { [weak self] in
                 self?.close()
                 self?.onSettings()
+            }, onDetails: { [weak self] in
+                self?.close()
+                self?.onDetails($0)
             }, onResize: { [weak self] in self?.resize(to: $0, animated: true) },
             onBoardHeight: { [weak self] in self?.boardHeightChanged($0) },
             onPin: { [weak self] in self?.pinChanged($0) }))
@@ -256,6 +262,7 @@ private struct IslandRoot: View {
     let onExpand: () -> Void
     let onClose: () -> Void
     let onSettings: () -> Void
+    let onDetails: (ProviderID?) -> Void
     let onResize: (CGSize) -> Void
     let onBoardHeight: (CGFloat) -> Void
     let onPin: (Bool) -> Void
@@ -284,7 +291,8 @@ private struct IslandRoot: View {
             if state.isExpanded {
                 ScrollView(.vertical) {
                     LiveBoardView(
-                        model: model, state: state.board, now: input.now, onSettings: onSettings, onClose: onClose)
+                        model: model, state: state.board, now: input.now, onSettings: onSettings, onDetails: onDetails,
+                        onClose: onClose)
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { onBoardHeight($0) }
                 }
                 .scrollBounceBehavior(.basedOnSize)

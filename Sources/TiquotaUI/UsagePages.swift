@@ -559,7 +559,7 @@ private struct TitledSection<Accessory: View, Content: View>: View {
     }
 }
 
-private struct Statistic: View {
+struct Statistic: View {
     let title: String
     let value: String
     var detail: String?
@@ -576,7 +576,7 @@ private struct Statistic: View {
     }
 }
 
-private struct SegmentedPills<Option: Hashable>: View {
+struct SegmentedPills<Option: Hashable>: View {
     let options: [Option]
     let title: (Option) -> String
     @Binding var selection: Option

@@ -6,6 +6,7 @@ public struct PricingCatalog: Sendable {
         public let price: ModelPrice
         /// 价格版本，例如 `litellm@2026-12-30`，与成本一起保存
         public let revision: String
+        public let source: PriceTable.Source
     }
 
     public let tables: [PriceTable]
@@ -19,11 +20,16 @@ public struct PricingCatalog: Sendable {
             for price in table.models {
                 let key = Self.key(price.vendor, price.model)
                 if index[key] == nil {
-                    index[key] = Match(price: price, revision: "\(table.source.rawValue)@\(day)")
+                    index[key] = Match(price: price, revision: "\(table.source.rawValue)@\(day)", source: table.source)
                 }
             }
         }
         self.index = index
+    }
+
+    /// 实际生效的全部价格，每个模型一条，按供应商和名称排列。
+    public var prices: [Match] {
+        index.values.sorted { ($0.price.vendor, $0.price.model) < ($1.price.vendor, $1.price.model) }
     }
 
     /// 精确匹配模型名，只允许去掉 `[1m]` 这类后缀和末尾的日期，不做模糊匹配。

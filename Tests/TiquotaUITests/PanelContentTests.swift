@@ -300,9 +300,9 @@ private func notices(_ content: PanelContent) -> [PanelContent.Notice] {
     @Test func 数字和模型名称() {
         #expect([999, 1000, 99_949, 99_950, 999_499, 999_500, 807_700_000, 999_950_000].map(DisplayText.tokens)
             == ["999", "1.0K", "99.9K", "100K", "999K", "1.0M", "807.7M", "1.00B"])
-        #expect(["claude-opus-5-6", "claude-haiku-5-5-20261001", "claude-sonnet-5", "gpt-6.3-astra", "gpt-5.6", "codex-auto-review"]
+        #expect(["claude-opus-5-6", "claude-haiku-5-5-20261001", "claude-sonnet-5", "gpt-6.3-astra", "gpt-5.6", "codex-auto-review", "gemini-4-neon", "gemini-helium", "gemini-3.5-flash-lite"]
             .map(DisplayText.modelName)
-            == ["Opus 5.6", "Haiku 5.5", "Sonnet 5", "GPT-6.3 Astra", "GPT-5.6", "codex-auto-review"])
+            == ["Opus 5.6", "Haiku 5.5", "Sonnet 5", "GPT-6.3 Astra", "GPT-5.6", "codex-auto-review", "Gemini 4 Neon", "Gemini Helium", "Gemini 3.5 Flash Lite"])
     }
 
     @Test func 刘海位置() throws {

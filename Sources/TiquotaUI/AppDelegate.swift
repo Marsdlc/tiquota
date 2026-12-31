@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import TiquotaCore
 
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -8,6 +9,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var panel: PanelController?
     private var island: IslandController?
     private var settingsWindow: NSWindow?
+    private lazy var details = DetailWindowController(model: model)
 
     public override init() { super.init() }
 
@@ -20,9 +22,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
         NSApp.setActivationPolicy(.accessory)
         NSApp.mainMenu = Self.mainMenu()
-        panel = PanelController(model: model, onSettings: { [weak self] in self?.showSettings() })
+        let showDetails: (ProviderID?) -> Void = { [weak self] in self?.details.show(.details, provider: $0) }
+        panel = PanelController(model: model, onSettings: { [weak self] in self?.showSettings() }, onDetails: showDetails)
         statusItem = StatusItemController(model: model, onClick: { [weak self] in self?.statusItemClicked() })
-        island = IslandController(model: model, onSettings: { [weak self] in self?.showSettings() })
+        island = IslandController(model: model, onSettings: { [weak self] in self?.showSettings() }, onDetails: showDetails)
         island?.onVisibilityChange = { [weak self] in self?.updateStatusItem() }
         island?.statusItemWindow = { [weak self] in self?.statusItem?.button?.window }
         updateStatusItem()
@@ -36,6 +39,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             // 开发时自动打开面板并固定，方便截图核对：panel 为菜单栏面板，其他值为灵动岛
             switch ProcessInfo.processInfo.environment["TIQUOTA_OPEN_PANEL"] {
             case nil: break
+            case "details": details.show(.details)
+            case "details-model", "details-session":
+                details.show(.details)
+                details.select(ProcessInfo.processInfo.environment["TIQUOTA_OPEN_PANEL"] == "details-model" ? .model : .session)
+            case "prices": details.show(.prices)
             case "panel": if let button = statusItem?.button { panel?.open(below: button) }
             case let page?:
                 island?.state.board.isPinned = true
@@ -105,6 +113,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private func showMenu(from button: NSStatusBarButton) {
         let menu = NSMenu()
         menu.addItem(withTitle: "立即更新", action: #selector(refresh), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "用量明细…", action: #selector(openDetails), keyEquivalent: "").target = self
         menu.addItem(withTitle: "设置…", action: #selector(openSettings), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 Tiquota", action: #selector(NSApplication.terminate), keyEquivalent: "")
@@ -113,6 +122,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     @objc private func refresh() { model.refresh() }
     @objc private func openSettings() { showSettings() }
+    @objc private func openDetails() { details.show(.details) }
 
     private func showSettings() {
         if settingsWindow == nil {

@@ -11,11 +11,14 @@ final class AppModel {
     private(set) var live = LiveSnapshot.empty
     private(set) var todayCost: UsageSummary?
     /// 活跃会话的标题。可能来自提示词，只留在内存里
-    private(set) var titles: [LiveSession.ID: String] = [:]
+    var titles: [LiveSession.ID: String] = [:]
     /// 活跃会话的累计 token
     private(set) var sessionTokens: [LiveSession.ID: Int] = [:]
     /// 用量页的统计，打开用量页时才读取
     private var report: UsageReport?
+    /// 用量每次变化后加 1，明细窗口据此重新读取
+    var usageVersion = 0
+    var prices: PriceState?
     /// 数据库无法使用时的说明，不影响额度功能
     private(set) var problem: String?
     /// 无法读取的日志文件数，大于 0 时统计不完整
@@ -33,6 +36,10 @@ final class AppModel {
     @ObservationIgnored private let environment = CommandEnvironment.shared
     @ObservationIgnored private var scheduler: QuotaScheduler?
     @ObservationIgnored var store: UsageStore?
+    @ObservationIgnored private var updater: PricingUpdater?
+    @ObservationIgnored private var ingestor: LogIngestor?
+    /// 价格表已更新，但还没有成功补算
+    @ObservationIgnored private var needsRepricing = false
     @ObservationIgnored private var systemEvents: SystemEvents?
     @ObservationIgnored private var costTask: Task<Void, Never>?
     /// 正在显示用量页的面板数
@@ -151,7 +158,10 @@ final class AppModel {
         await updateCost()
 
         let updater = AppPaths.pricingUpdater()
+        self.updater = updater
         let ingestor = LogIngestor(sources: providers.compactMap(\.logs), store: store, catalog: await updater.catalog)
+        self.ingestor = ingestor
+        await loadPrices()
         let monitor = monitor
         await monitor.setExcluded(settings.disabledProviders)
         let snapshots = await monitor.updates()
@@ -163,13 +173,10 @@ final class AppModel {
                 Task { [weak self] in await self?.scanFinished(result, unreadable: await ingestor.unreadableFiles.count) }
             })
         }
-        Task.detached(priority: .utility) { [weak self] in
+        Task(priority: .utility) { [weak self] in
             // 每小时检查一次，价格表满 24 小时才会真正下载
             while !Task.isCancelled {
-                if await updater.refresh().contains(where: { $0.result == .updated }) {
-                    _ = try? await ingestor.setCatalog(await updater.catalog)
-                    await self?.updateCost()
-                }
+                await self?.updatePrices()
                 try? await Task.sleep(for: .seconds(3600))
             }
         }
@@ -181,6 +188,52 @@ final class AppModel {
                 Task { [weak self] in await self?.updateCost() }
             }
         }
+    }
+
+    // MARK: - 价格
+
+    struct PriceState {
+        var catalog: PricingCatalog
+        /// 最近一次确认有效的时间，只有内置价格时为 nil
+        var checkedAt: Date?
+        var isUpdating = false
+        var error: String?
+    }
+
+    private func loadPrices() async {
+        guard let updater else { return }
+        let (catalog, checkedAt) = (await updater.catalog, await updater.checkedAt)
+        if prices == nil { prices = PriceState(catalog: catalog) }
+        prices?.catalog = catalog
+        prices?.checkedAt = checkedAt
+    }
+
+    /// - Parameter force: 用户要求立即更新，不等 24 小时
+    func updatePrices(force: Bool = false) async {
+        guard let updater, let ingestor, prices?.isUpdating != true else { return }
+        prices?.isUpdating = true
+        defer { prices?.isUpdating = false }
+        let outcomes = await updater.refresh(force: force)
+        if outcomes.contains(where: { $0.result == .updated }) { needsRepricing = true }
+        var failures = outcomes.compactMap { outcome -> String? in
+            guard case .failed(let reason) = outcome.result else { return nil }
+            return "\(outcome.source.rawValue)：\(reason)"
+        }
+        let retries = needsRepricing
+        if needsRepricing {
+            do {
+                // 只为之前没有价格的请求补算，已有的成本不变
+                try await ingestor.setCatalog(await updater.catalog)
+                needsRepricing = false
+                await updateCost()
+            } catch {
+                // 价格表已经保存，之后不会再下载，所以要记住下次重试
+                failures.append("补算成本：\(error)")
+            }
+        }
+        await loadPrices()
+        // 没到更新时间时什么也没做，保留上次的结果
+        if !outcomes.isEmpty || retries { prices?.error = failures.isEmpty ? nil : failures.joined(separator: "\n") }
     }
 
     private func liveChanged(_ snapshot: LiveSnapshot) {
@@ -227,7 +280,7 @@ final class AppModel {
         report.flatMap { $0.isValid(providers: enabledProviders, now: now) ? $0 : nil }
     }
 
-    private var enabledProviders: [ProviderID] {
+    var enabledProviders: [ProviderID] {
         providers.map(\.id).filter { !settings.disabledProviders.contains($0) }
     }
 
@@ -277,6 +330,7 @@ final class AppModel {
     }
 
     private func updateCost() async {
+        usageVersion += 1
         await updateReport()
         guard let store else { return }
         let today = Calendar.local.startOfDay(for: Date())

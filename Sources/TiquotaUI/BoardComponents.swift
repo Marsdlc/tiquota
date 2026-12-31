@@ -119,7 +119,7 @@ struct BoardBackground<S: InsettableShape>: View {
 }
 
 /// 模糊窗口后面的内容。各版本系统的效果一致，后面的文字会完全模糊，不干扰阅读。
-private struct FrostedGlass: NSViewRepresentable {
+struct FrostedGlass: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
         view.material = .hudWindow
